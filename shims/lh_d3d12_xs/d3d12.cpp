@@ -98,6 +98,64 @@ extern "C" HRESULT WINAPI lh_D3D12SerializeVersionedRootSignature(const void* de
 // which of the two is our object and swaps them when needed.
 namespace {
 
+ID3D12Device* g_pcDevice;
+
+// The PC device was removed (DXGI_ERROR_DEVICE_REMOVED 0x887A0005 and friends): say why, once.
+// DRED (enabled at device creation) adds the GPU page-fault address and, per command list, how
+// far the GPU got (auto-breadcrumbs); the debug layer's stored messages come last.
+void report_removed(const char* where) {
+    static volatile LONG once = 0;
+    ID3D12Device* dev = g_pcDevice;
+    if (!dev) return;
+    HRESULT reason = dev->GetDeviceRemovedReason();
+    if (reason == S_OK || InterlockedExchange(&once, 1)) return;
+    lh::log("d3d12: DEVICE REMOVED (noticed at %s): reason 0x%08lX%s", where, (unsigned long)reason,
+            reason == (HRESULT)0x887A0006 ? " (hung: a GPU job ran too long)"
+            : reason == (HRESULT)0x887A0007 ? " (reset)"
+            : reason == (HRESULT)0x887A0020 ? " (driver internal error)"
+            : reason == (HRESULT)0x887A0005 ? " (removed)" : "");
+    ID3D12DeviceRemovedExtendedData* dred = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData), (void**)&dred))) {
+        D3D12_DRED_PAGE_FAULT_OUTPUT pf{};
+        if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&pf)) && pf.PageFaultVA) {
+            lh::log("  GPU page fault at GPU address 0x%llx", (unsigned long long)pf.PageFaultVA);
+            int k = 0;
+            for (auto* a = pf.pHeadExistingAllocationNode; a && k < 8; a = a->pNext, k++)
+                lh::log("    live allocation there: %s (type %d)", a->ObjectNameA ? a->ObjectNameA : "(unnamed)", (int)a->AllocationType);
+            k = 0;
+            for (auto* a = pf.pHeadRecentFreedAllocationNode; a && k < 8; a = a->pNext, k++)
+                lh::log("    recently freed there: %s (type %d)", a->ObjectNameA ? a->ObjectNameA : "(unnamed)", (int)a->AllocationType);
+        }
+        D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT bc{};
+        if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&bc))) {
+            int k = 0;
+            for (auto* n = bc.pHeadAutoBreadcrumbNode; n && k < 16; n = n->pNext) {
+                UINT done = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0;
+                if (done >= n->BreadcrumbCount) continue;  // finished lists are not the culprit
+                k++;
+                lh::log("  unfinished command list %s on queue %s: %u of %u operations done",
+                        n->pCommandListDebugNameA ? n->pCommandListDebugNameA : "(unnamed)",
+                        n->pCommandQueueDebugNameA ? n->pCommandQueueDebugNameA : "(unnamed)", done, n->BreadcrumbCount);
+                if (n->pCommandHistory && done < n->BreadcrumbCount)
+                    lh::log("    stopped at operation #%u (D3D12_AUTO_BREADCRUMB_OP %d)", done, (int)n->pCommandHistory[done]);
+            }
+        }
+        dred->Release();
+    }
+    ID3D12InfoQueue* q = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12InfoQueue), (void**)&q))) {
+        UINT64 n = q->GetNumStoredMessages();
+        for (UINT64 i = n > 40 ? n - 40 : 0; i < n; i++) {
+            SIZE_T len = 0;
+            q->GetMessage(i, nullptr, &len);
+            std::vector<uint8_t> buf(len);
+            auto m = (D3D12_MESSAGE*)buf.data();
+            if (SUCCEEDED(q->GetMessage(i, m, &len))) lh::log("    d3d12 debug: %s", m->pDescription);
+        }
+        q->Release();
+    }
+}
+
 template <class T> void order_sret(T*& ret, void*& self) {
     if (lh::is_probe(ret) && !lh::is_probe(self)) {
         void* object = (void*)ret;
@@ -196,6 +254,7 @@ HRESULT WINAPI Queue_CopyPageMappings(void*, UINT count, const void*, uint64_t, 
 volatile LONG64 g_presents = 0;
 HRESULT WINAPI Queue_PresentX(void*, UINT planes, const void*, const void*) {
     LONG64 k = InterlockedIncrement64(&g_presents);
+    report_removed("PresentX");  // cheap when the device is fine
     if (k == 1 || k == 60 || k == 600 || k % 3600 == 0) lh::log("queue #32 PresentX #%lld (%u planes) - not shown yet", (long long)k, planes);
     return S_OK;
 }
@@ -819,6 +878,7 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
                                           __uuidof(ID3D12Resource), (void**)&r);
         if (FAILED(hr)) {
             lh::log("  fallback CreateCommittedResource failed 0x%08lX", (unsigned long)hr);
+            report_removed("CreatePlacedResourceX");
             return hr;
         }
     }
@@ -1122,7 +1182,6 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
 // result pointer comes first, then the device). The game sizes and aligns its own memory with
 // this before placing resources there (#133), so the answer must be the PC one - computed the
 // same way #133 will create the resource (Xbox-only flag bits dropped; buffers cross-adapter).
-ID3D12Device* g_pcDevice;
 UINT subresource_count(const D3D12_RESOURCE_DESC& d) {
     if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return 1;
     UINT mips = d.MipLevels ? d.MipLevels : 1;
@@ -2083,6 +2142,20 @@ ID3D12Device* create_pc_device() {
             lh::log("d3d12: debug layer enabled (LH_D3D_DEBUG=1)");
         } else {
             lh::log("d3d12: LH_D3D_DEBUG=1 but the debug layer is not installed (Settings > Optional features > Graphics Tools)");
+        }
+    }
+    // DRED: on a device removal, where the GPU faulted and how far each list got
+    // (report_removed). Small cost; LH_DRED=0 turns it off.
+    char dred[8] = "";
+    if (!(GetEnvironmentVariableA("LH_DRED", dred, sizeof(dred)) && dred[0] == '0')) {
+        typedef HRESULT(WINAPI * GetDebugFn)(REFIID, void**);
+        auto getDebug = (GetDebugFn)GetProcAddress(pc_d3d12(), "D3D12GetDebugInterface");
+        ID3D12DeviceRemovedExtendedDataSettings* ds = nullptr;
+        if (getDebug && SUCCEEDED(getDebug(__uuidof(ID3D12DeviceRemovedExtendedDataSettings), (void**)&ds))) {
+            ds->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            ds->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            ds->Release();
+            lh::log("d3d12: DRED on (device-removal diagnostics)");
         }
     }
     ID3D12Device* dev = nullptr;
