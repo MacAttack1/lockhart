@@ -4,7 +4,7 @@ Generated from `game_scarlett_master.exe` (build timestamp 0x6AF783D4) by `tools
 
 - **587** imported functions across **68** DLLs
 - **477** load straight from Windows (56 DLLs)
-- **110** are Xbox-only and go through Lockhart shims — **59 implemented**
+- **110** are Xbox-only and go through Lockhart shims — **66 implemented**
 
 ## Xbox-only DLLs
 
@@ -17,7 +17,7 @@ Generated from `game_scarlett_master.exe` (build timestamp 0x6AF783D4) by `tools
 | Input | `GameInput.dll` | `shims/lh_gameinput` | 1/1 | Forward to the PC GameInput runtime |
 | Memory | `xmem.dll` | `shims/lh_xmem` | 12/12 | Emulate physical-page allocation on VirtualAlloc; budget for 6 GB VRAM |
 | Online | `libHttpClient.GDK.dll` | `shims/lh_httpclient` | 38/38 | Offline: every request fails cleanly |
-| Ray tracing | `XboxBvhBuilder.dll` | `shims/lh_xboxbvh` | 0/7 | Disabled on laptop profile; no-op builds |
+| Ray tracing | `XboxBvhBuilder.dll` | `shims/lh_xboxbvh` | 7/7 | Disabled on laptop profile; no-op builds |
 | Storage | `XCRDAPI.dll` | `shims/lh_xcrdapi` | 1/1 | Factory is a probe (staging-size call accepted). Next: queues/files over Win32 async IO and converted data |
 | Textures | `xg_xs.dll` | `shims/lh_xg_xs` | 0/2 | Xbox texture tiling info; textures are pre-converted so mostly linear layouts |
 | Upscaling | `amd_fidelityfx_loader_xbox.dll` | `shims/lh_ffx` | 4/4 | Reports no upscaler (documented ffx-api answer). Next: forward to AMD PC FidelityFX DLL |
@@ -113,13 +113,13 @@ Generated from `game_scarlett_master.exe` (build timestamp 0x6AF783D4) by `tools
 - [x] `HCTraceSetEtwEnabled`
 
 ### `XboxBvhBuilder.dll` (`shims/lh_xboxbvh`)
-- [ ] `??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z`
-- [ ] `??1XboxBvhBuilder@@QEAA@XZ`
-- [ ] `?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z`
-- [ ] `?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z`
-- [ ] `?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z`
-- [ ] `?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z`
-- [ ] `?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z`
+- [x] `??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z`
+- [x] `??1XboxBvhBuilder@@QEAA@XZ`
+- [x] `?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z`
+- [x] `?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z`
+- [x] `?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z`
+- [x] `?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z`
+- [x] `?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z`
 
 ### `XCRDAPI.dll` (`shims/lh_xcrdapi`)
 - [x] `DStorageGetFactory`
