@@ -1107,6 +1107,140 @@ void WINAPI Device_CreateSamplerX(void* self, const uint8_t* x, uint64_t dest) {
     data<DeviceData>(self)->real->CreateSampler(&d, h);
 }
 
+// ------------------------------------------------------------------ pipeline states
+// device #86 (Xbox): CreatePipelineState(&{SizeInBytes, pStream}, riid, &pso) - the PC
+// ID3D12Device2::CreatePipelineState shape (game+0x142479a59 builds a 0x2B0-byte stream).
+//
+// This is where the game's compiled shaders arrive. They were compiled for the Xbox GPU; whether
+// a PC driver can use them depends on what is inside their DXBC containers (a portable DXIL part
+// or only the console's native code). Lockhart:
+//   1. walks the stream with the PC subobject layout, unwrapping the root signature,
+//   2. logs every shader's container parts (first pipelines), so we can see what the game ships,
+//   3. asks the PC driver to build the pipeline,
+//   4. if it can't, hands back a stand-in pipeline object so start-up can continue (draws that
+//      use it are not rendered yet) - this is the "shader wall" and is logged as such.
+bool safe_read_bytes(void* dst, const void* src, size_t n) {
+    __try {
+        memcpy(dst, src, n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+// payload size and alignment per PC subobject type (d3d12.h, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE)
+struct SubInfo { uint16_t size, align; };
+const SubInfo kSub[] = {
+    {8, 8},   {16, 8}, {16, 8}, {16, 8}, {16, 8}, {16, 8}, {16, 8},  // root sig, VS PS DS HS GS CS
+    {32, 8},  {264, 4}, {4, 4}, {40, 4}, {52, 4}, {16, 8}, {4, 4},   // SO, blend, mask, rast, DS, IL, IB cut
+    {4, 4},   {36, 4}, {4, 4}, {8, 4}, {4, 4}, {16, 8}, {4, 4},      // topology, RTV fmts, DSV fmt, sample, node, cached, flags
+    {56, 4},  {24, 8}, {0, 0}, {16, 8}, {16, 8}, {60, 4}, {40, 4},   // DS1, view inst, (23 unused), AS, MS, DS2, rast1
+    {40, 4},                                                          // rast2
+};
+const char* kSubName[] = {"RootSig", "VS", "PS", "DS", "HS", "GS", "CS", "StreamOut", "Blend", "SampleMask",
+                          "Rasterizer", "DepthStencil", "InputLayout", "IBStripCut", "Topology", "RTFormats",
+                          "DSFormat", "SampleDesc", "NodeMask", "CachedPSO", "Flags", "DepthStencil1",
+                          "ViewInstancing", "?", "AS", "MS", "DepthStencil2", "Rasterizer1", "Rasterizer2"};
+
+void describe_shader(const char* stage, const void* code, uint64_t size, bool verbose, bool* hasDxil) {
+    uint8_t head[32];
+    if (!code || size < 32 || !safe_read_bytes(head, code, 32)) {
+        if (verbose) lh::log("    %s: %llu bytes (unreadable)", stage, size);
+        return;
+    }
+    uint32_t magic, count;
+    memcpy(&magic, head, 4);
+    memcpy(&count, head + 28, 4);
+    if (magic != 0x43425844 /* DXBC */ || count > 64) {
+        if (verbose) lh::log("    %s: %llu bytes, not a DXBC container (starts %02x%02x%02x%02x)", stage, size, head[0],
+                             head[1], head[2], head[3]);
+        return;
+    }
+    char parts[64 * 6] = "";
+    size_t o = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t off = 0, fourcc = 0, psize = 0;
+        if (!safe_read_bytes(&off, (const uint8_t*)code + 32 + 4 * i, 4) || off + 8 > size) break;
+        safe_read_bytes(&fourcc, (const uint8_t*)code + off, 4);
+        safe_read_bytes(&psize, (const uint8_t*)code + off + 4, 4);
+        if (fourcc == 0x4C495844 /* DXIL */) *hasDxil = true;
+        char cc[5] = {(char)(fourcc & 0xFF), (char)(fourcc >> 8 & 0xFF), (char)(fourcc >> 16 & 0xFF), (char)(fourcc >> 24), 0};
+        for (int k = 0; k < 4; k++) if (cc[k] < 32 || cc[k] > 126) cc[k] = '.';
+        o += snprintf(parts + o, sizeof(parts) - o, "%s%s(%u)", i ? " " : "", cc, psize);
+        if (o >= sizeof(parts) - 16) break;
+    }
+    if (verbose) lh::log("    %s: %llu bytes, DXBC parts: %s", stage, size, parts);
+}
+
+ID3D12Device2* device2(void* self) {
+    static ID3D12Device2* d2 = nullptr;
+    if (!d2) data<DeviceData>(self)->real->QueryInterface(__uuidof(ID3D12Device2), (void**)&d2);
+    return d2;
+}
+void** g_psoVt;
+volatile LONG g_psoTotal = 0, g_psoReal = 0, g_psoStandIn = 0;
+
+HRESULT WINAPI Device_CreatePipelineState(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID, void** out) {
+    if (!out || !desc) return E_POINTER;
+    *out = nullptr;
+    const LONG index = InterlockedIncrement(&g_psoTotal);
+    const bool verbose = index <= 12;
+    std::vector<uint8_t> pc(desc->SizeInBytes);
+    memcpy(pc.data(), desc->pPipelineStateSubobjectStream, desc->SizeInBytes);
+    bool parsed = true, anyShader = false, allDxil = true;
+    if (verbose) lh::log("device #86 CreatePipelineState #%ld (stream %zu bytes):", index, (size_t)desc->SizeInBytes);
+    for (size_t off = 0; off + 4 <= pc.size();) {
+        uint32_t type;
+        memcpy(&type, pc.data() + off, 4);
+        if (type >= sizeof(kSub) / sizeof(kSub[0]) || !kSub[type].size) {
+            if (verbose) lh::log("    subobject type %u at +0x%zx is not a PC type - stream not translatable yet", type, off);
+            parsed = false;
+            break;
+        }
+        size_t payload = off + kSub[type].align;  // 4-byte type, payload aligned to its own alignment
+        if (kSub[type].align == 4) payload = off + 4;
+        if (payload + kSub[type].size > pc.size()) { parsed = false; break; }
+        uint8_t* p = pc.data() + payload;
+        if (type == 0) {  // root signature: our wrapper -> real
+            void* w;
+            memcpy(&w, p, 8);
+            IUnknown* r = real_of(w);
+            memcpy(p, &r, 8);
+        } else if ((type >= 1 && type <= 6) || type == 24 || type == 25) {
+            D3D12_SHADER_BYTECODE bc;
+            memcpy(&bc, p, sizeof(bc));
+            if (bc.pShaderBytecode && bc.BytecodeLength) {
+                bool dxil = false;
+                anyShader = true;
+                describe_shader(kSubName[type], bc.pShaderBytecode, bc.BytecodeLength, verbose, &dxil);
+                allDxil = allDxil && dxil;
+            }
+        } else if (verbose && type != 0) {
+            // (other subobjects pass through unchanged)
+        }
+        off = (payload + kSub[type].size + 7) & ~(size_t)7;
+    }
+    HRESULT hr = E_FAIL;
+    ID3D12PipelineState* real = nullptr;
+    if (parsed && device2(self)) {
+        D3D12_PIPELINE_STATE_STREAM_DESC pd{pc.size(), pc.data()};
+        hr = device2(self)->CreatePipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&real);
+    }
+    if (SUCCEEDED(hr)) {
+        InterlockedIncrement(&g_psoReal);
+        if (verbose) lh::log("  -> real PC pipeline created");
+        return wrap<UnknownData>("ID3D12PipelineState (Xbox)", g_psoVt, real, out);
+    }
+    LONG stand = InterlockedIncrement(&g_psoStandIn);
+    if (verbose || (stand & (stand - 1)) == 0)
+        lh::log("  -> PC driver refused (0x%08lX; %s) - stand-in pipeline #%ld (%ld real so far). SHADER WALL", (unsigned long)hr,
+                !parsed ? "stream layout differs" : !anyShader ? "no shaders" : allDxil ? "shaders have DXIL" : "shaders have no DXIL part",
+                stand, g_psoReal);
+    void* obj = lh::make_probe_object("ID3D12PipelineState (Xbox, stand-in)", g_psoVt, sizeof(UnknownData));
+    if (!obj) return E_OUTOFMEMORY;
+    *out = obj;
+    return S_OK;
+}
+
 // device #16 CreateRootSignature(nodeMask, blob, size, riid, &root). The blob comes from the
 // game's compiled shaders; PC accepts standard serialized root signatures. Logged either way.
 HRESULT WINAPI Device_CreateRootSignature(void* self, UINT, const void* blob, SIZE_T size, REFIID, void** out) {
@@ -1208,6 +1342,9 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         vt[70] = (void*)&Device_CreateShaderResourceViewAtAddress;
         vt[25] = (void*)&Device_GetResourceAllocationInfo;
         vt[61] = (void*)&Device_CreateSamplerX;
+        vt[86] = (void*)&Device_CreatePipelineState;
+        g_psoVt = lh::probe_vtable_copy();
+        g_psoVt[6] = (void*)&Object_SetName;
         vt[4] = (void*)&Device_SetPrivateData;
         vt[27] = (void*)&Device_CreateCommittedResource;
         vt[127] = (void*)&Device_CreateCommittedResource3X;
