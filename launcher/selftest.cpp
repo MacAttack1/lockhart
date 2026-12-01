@@ -215,10 +215,10 @@ void test_xmem(HMODULE x) {
     // General allocator (no game hooks in this process -> default allocator).
     void* a = Alloc(100, 0);
     void* b = Alloc(1 << 20, 0);
-    result(a && b && ((uintptr_t)a & 15) == 0, "XMemAlloc small64k and large");
+    result(a && b && ((uintptr_t)a & 15) == 0, "XMemAlloc small and large");
     Free(a, 0);
     Free(b, 0);
-    result(true, "XMemFree small64k and large");
+    result(true, "XMemFree small and large");
 }
 
 void test_http(HMODULE h) {
