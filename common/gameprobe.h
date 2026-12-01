@@ -76,8 +76,19 @@ inline LONG CALLBACK watch_handler(EXCEPTION_POINTERS* ep) {
         return EXCEPTION_CONTINUE_SEARCH;
     const uint64_t addr = ep->ExceptionRecord->ExceptionInformation[1], page = addr & ~0xfffull;
     if (!watched(page)) return EXCEPTION_CONTINUE_SEARCH;
+    // One line per (writer, page): the loader's own memcpy fills many lines otherwise.
+    static volatile uint64_t seen[256] = {};
+    static volatile LONG nseen = 0;
+    const uint64_t key = c->Rip ^ (page << 4);
+    bool fresh = true;
+    for (LONG i = 0; i < nseen && i < 256; i++)
+        if (seen[i] == key) { fresh = false; break; }
+    if (fresh) {
+        const LONG slot = InterlockedIncrement(&nseen) - 1;
+        if (slot < 256) seen[slot] = key;
+    }
     static volatile LONG n = 0;
-    if (InterlockedIncrement(&n) <= 60) {
+    if (fresh && InterlockedIncrement(&n) <= 80) {
         char where[300];
         describe_address((const void*)c->Rip, where, sizeof(where));
         char callers[200] = "";
@@ -129,7 +140,16 @@ inline void* build_hook(void* a, void* b, void* c, void* d, void* e, void* f, vo
             log("probe: program build #%ld returned null (null #%ld, called from %s)", n, k, where);
             const char* names[] = {"shader1", "shader2", "shader3", "shader4", "shader5"};
             void* s[] = {a, b, c, d, e};
-            for (int i = 0; i < 5; i++) describe_shader(names[i], (uint64_t)s[i]);
+            for (int i = 0; i < 5; i++) {
+                describe_shader(names[i], (uint64_t)s[i]);
+                const uint64_t code = s[i] ? read_u64((uint64_t)s[i] + 8) : 0;
+                MEMORY_BASIC_INFORMATION mbi = {};
+                if (code && VirtualQuery((const void*)code, &mbi, sizeof(mbi)))
+                    log("        its page: protect 0x%lx, type 0x%lx, state 0x%lx, region %p + 0x%zx (allocation %p)%s",
+                        (unsigned long)mbi.Protect, (unsigned long)mbi.Type, (unsigned long)mbi.State, mbi.BaseAddress,
+                        (size_t)mbi.RegionSize, mbi.AllocationBase,
+                        watched(code & ~0xfffull) ? " - watched page" : "");
+            }
             log("      extra args %p %p", f, g);
         }
     } else if (n <= 3) {
