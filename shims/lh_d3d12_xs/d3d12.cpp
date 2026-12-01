@@ -15,6 +15,7 @@
 #include "probe.h"
 #include <d3d12.h>
 #include <dxgi1_2.h>
+#include <map>
 
 namespace {
 
@@ -489,6 +490,115 @@ HRESULT WINAPI Device_QueryInterface(void* self, REFIID riid, void** out) {
     return E_NOINTERFACE;
 }
 
+// ------------------------------------------------------------------ resources at game addresses
+// Xbox device #133 (game+0x1e8684c): CreatePlacedResourceX(address, desc, state, clear, riid, out)
+// creates a resource at an address in memory the game allocated with xmem - on Xbox the CPU and
+// GPU share memory, so the game decides where every buffer lives. The desc is the PC
+// D3D12_RESOURCE_DESC layout (seen: BUFFER, width = pool size, ROW_MAJOR, flags 0x20004, where
+// 0x4 is ALLOW_UNORDERED_ACCESS and 0x20000 is Xbox-only); the state 0xFFFFFFFF has no PC meaning.
+//
+// PC equivalent: every block of "physical pages" xmem hands out is a pagefile section, so the GPU
+// gets a heap over that same section (ID3D12Device3::OpenExistingHeapFromFileMapping) and the
+// resource is placed at the matching offset. GPU and game then share the bytes, as on Xbox.
+// Such heaps live in system memory (correct first; hot resources can move to VRAM later).
+struct ResourceData {
+    ID3D12Resource* real;
+    uint64_t xboxAddress;  // what the game believes is the resource's GPU address
+    D3D12_RESOURCE_DESC desc;
+};
+void** g_resourceVt;
+SRWLOCK g_heapLock = SRWLOCK_INIT;
+std::map<HANDLE, ID3D12Heap*> g_sectionHeaps;
+
+typedef BOOL(WINAPI* LookupFn)(const void*, HANDLE*, uint64_t*, uint64_t*, uint64_t*);
+LookupFn xmem_lookup() {
+    static LookupFn f = (LookupFn)GetProcAddress(GetModuleHandleW(L"xmem.dll"), "LockhartLookup");
+    return f;
+}
+
+ID3D12Heap* heap_for_section(ID3D12Device* dev, HANDLE section) {
+    AcquireSRWLockExclusive(&g_heapLock);
+    ID3D12Heap* h = g_sectionHeaps[section];
+    if (!h) {
+        ID3D12Device3* dev3 = nullptr;
+        if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12Device3), (void**)&dev3))) {
+            HRESULT hr = dev3->OpenExistingHeapFromFileMapping(section, __uuidof(ID3D12Heap), (void**)&h);
+            if (FAILED(hr)) lh::log("d3d12: OpenExistingHeapFromFileMapping failed 0x%08lX", (unsigned long)hr);
+            dev3->Release();
+        } else {
+            lh::log("d3d12: ID3D12Device3 not available (needs Windows 10 1709+ and a current driver)");
+        }
+        g_sectionHeaps[section] = h;
+    }
+    ReleaseSRWLockExclusive(&g_heapLock);
+    return h;
+}
+
+ResourceData* res_of(void* w) { return data<ResourceData>(w); }
+HRESULT WINAPI Resource_Map(void* self, UINT, const D3D12_RANGE*, void** out) {
+    // The game's own view of the memory is the resource: hand back its address.
+    if (out) *out = (void*)res_of(self)->xboxAddress;
+    return S_OK;
+}
+void WINAPI Resource_Unmap(void*, UINT, const D3D12_RANGE*) {}
+D3D12_RESOURCE_DESC* WINAPI Resource_GetDesc(D3D12_RESOURCE_DESC* ret, void* self) {  // struct return, Xbox-style
+    *ret = res_of(self)->desc;
+    return ret;
+}
+uint64_t WINAPI Resource_GetGPUVirtualAddress(void* self) { return res_of(self)->xboxAddress; }
+
+HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const D3D12_RESOURCE_DESC* desc, UINT state,
+                                            const D3D12_CLEAR_VALUE* clear, REFIID, void** out) {
+    if (!out || !desc) return E_POINTER;
+    *out = nullptr;
+    ID3D12Device* dev = data<DeviceData>(self)->real;
+    static volatile LONG logs = 0;
+    const bool verbose = InterlockedIncrement(&logs) <= 30;
+    if (verbose)
+        lh::log("device #133 CreatePlacedResourceX(at 0x%llx, dim %d, %llux%u, format %d, layout %d, flags 0x%x, state 0x%x)",
+                address, (int)desc->Dimension, desc->Width, desc->Height, (int)desc->Format, (int)desc->Layout,
+                (unsigned)desc->Flags, state);
+    HANDLE section = nullptr;
+    uint64_t offset = 0, sectionSize = 0, contiguous = 0;
+    if (!xmem_lookup() || !xmem_lookup()((void*)address, &section, &offset, &sectionSize, &contiguous)) {
+        lh::log("  address 0x%llx is not memory from xmem physical pages - not supported yet", address);
+        return E_INVALIDARG;
+    }
+    D3D12_RESOURCE_DESC pc = *desc;
+    pc.Flags = (D3D12_RESOURCE_FLAGS)((pc.Flags & 0x7F) | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+    D3D12_RESOURCE_ALLOCATION_INFO info = dev->GetResourceAllocationInfo(0, 1, &pc);
+    if (info.SizeInBytes > contiguous) {
+        lh::log("  resource needs %llu bytes but only %llu are contiguous in one section", info.SizeInBytes, contiguous);
+        return E_INVALIDARG;
+    }
+    if (info.Alignment && (offset % info.Alignment)) {
+        lh::log("  section offset 0x%llx is not %llu-aligned as PC D3D12 requires", offset, info.Alignment);
+        return E_INVALIDARG;
+    }
+    ID3D12Heap* heap = heap_for_section(dev, section);
+    if (!heap) return E_FAIL;
+    ID3D12Resource* r = nullptr;
+    HRESULT hr = dev->CreatePlacedResource(heap, offset, &pc, D3D12_RESOURCE_STATE_COMMON,
+                                           desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? nullptr : clear,
+                                           __uuidof(ID3D12Resource), (void**)&r);
+    if (FAILED(hr)) {
+        lh::log("  PC CreatePlacedResource failed 0x%08lX (section offset 0x%llx)", (unsigned long)hr, offset);
+        return hr;
+    }
+    void* obj = lh::make_probe_object("ID3D12Resource (Xbox)", g_resourceVt, sizeof(ResourceData));
+    if (!obj) {
+        r->Release();
+        return E_OUTOFMEMORY;
+    }
+    ResourceData* d = data<ResourceData>(obj);
+    d->real = r;
+    d->xboxAddress = address;
+    d->desc = *desc;
+    if (verbose) lh::log("  -> placed in section at offset 0x%llx (PC GPU address 0x%llx)", offset, r->GetGPUVirtualAddress());
+    *out = obj;
+    return S_OK;
+}
+
 ID3D12Device* create_pc_device() {
     typedef HRESULT(WINAPI * CreateFn)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
     auto create = pc_d3d12() ? (CreateFn)GetProcAddress(pc_d3d12(), "D3D12CreateDevice") : nullptr;
@@ -559,6 +669,13 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         g_fenceVt[10] = (void*)&Fence_Signal;
         void** vt = lh::probe_vtable_copy();
         vt[0] = (void*)&Device_QueryInterface;
+        vt[133] = (void*)&Device_CreatePlacedResourceX;
+        g_resourceVt = lh::probe_vtable_copy();
+        g_resourceVt[6] = (void*)&Object_SetName;
+        g_resourceVt[8] = (void*)&Resource_Map;
+        g_resourceVt[9] = (void*)&Resource_Unmap;
+        g_resourceVt[10] = (void*)&Resource_GetDesc;
+        g_resourceVt[11] = (void*)&Resource_GetGPUVirtualAddress;
         vt[6] = (void*)&Object_SetName;
         vt[8] = (void*)&Device_CreateCommandQueue;
         vt[26] = (void*)&Device_GetCustomHeapProperties;

@@ -11,6 +11,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <d3d12.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -54,6 +55,49 @@ bool safe_read(volatile uint64_t* p, uint64_t* v) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+// Device #133 path: xmem tells which section backs an address, and the GPU opens a heap over
+// that section (ID3D12Device3::OpenExistingHeapFromFileMapping) to place a buffer there.
+void gpu_heap_test(HMODULE x, uint8_t* mapped) {
+    typedef BOOL(WINAPI * LookupFn)(const void*, HANDLE*, uint64_t*, uint64_t*, uint64_t*);
+    auto look = (LookupFn)GetProcAddress(x, "LockhartLookup");
+    HANDLE sec = nullptr;
+    uint64_t off = 0, size = 0, contig = 0;
+    bool ok = look && look(mapped + 0x10000, &sec, &off, &size, &contig);
+    result(ok && sec && contig == 15 * 0x10000ull, "xmem: find the section behind a mapped address");
+    if (!ok) return;
+    HMODULE d = LoadLibraryW(L"d3d12.dll");
+    typedef HRESULT(WINAPI * CreateFn)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+    auto create = d ? (CreateFn)GetProcAddress(d, "D3D12CreateDevice") : nullptr;
+    ID3D12Device* dev = nullptr;
+    if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&dev))) {
+        result(false, "create a D3D12 device (default adapter) for the heap test");
+        return;
+    }
+    ID3D12Device3* dev3 = nullptr;
+    ID3D12Heap* heap = nullptr;
+    HRESULT hr = dev->QueryInterface(__uuidof(ID3D12Device3), (void**)&dev3);
+    if (SUCCEEDED(hr)) hr = dev3->OpenExistingHeapFromFileMapping(sec, __uuidof(ID3D12Heap), (void**)&heap);
+    result(SUCCEEDED(hr) && heap, "GPU heap over game memory (OpenExistingHeapFromFileMapping)");
+    if (heap) {
+        D3D12_RESOURCE_DESC rd = {};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = 0x10000;
+        rd.Height = 1;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        rd.Flags = (D3D12_RESOURCE_FLAGS)(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+        ID3D12Resource* r = nullptr;
+        hr = dev->CreatePlacedResource(heap, off, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), (void**)&r);
+        result(SUCCEEDED(hr) && r, "place a GPU buffer in that memory (device #133 path)");
+        if (r) r->Release();
+        heap->Release();
+    }
+    if (dev3) dev3->Release();
+    dev->Release();
 }
 
 void test_xmem(HMODULE x) {
@@ -153,6 +197,7 @@ void test_xmem(HMODULE x) {
             result(Map(part, 16, pp) == part && safe_write((volatile uint64_t*)(part + 0xFFF8), 42) &&
                        safe_read((volatile uint64_t*)(part + 0xFFF8), &v) && v == 42,
                    "map physical pages into it and use them");
+            gpu_heap_test(x, part);
             result(VirtualFree(part, 0, MEM_RELEASE) == TRUE, "release the mappable part");
             PFree(pc, pp);
         } else {

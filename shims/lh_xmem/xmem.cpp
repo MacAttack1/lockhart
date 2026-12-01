@@ -102,6 +102,7 @@ struct Reservation {
     uint64_t pageSize;  // 64 KB or 2 MB: how many bytes one PFN in a map call covers
     DWORD protect;
     std::vector<uint8_t> slots;  // one per 64 KB
+    std::vector<uint64_t> pfns;  // PFN mapped into each View slot (for LockhartLookup)
 };
 std::map<uint8_t*, Reservation> g_res;  // keyed by base
 
@@ -151,6 +152,8 @@ bool slot_map(Reservation& r, size_t i, uint64_t pfn) {
         return false;
     }
     r.slots[i] = View;
+    if (r.pfns.size() != r.slots.size()) r.pfns.assign(r.slots.size(), 0);
+    r.pfns[i] = pfn;
     return true;
 }
 
@@ -447,6 +450,32 @@ extern "C" BOOL WINAPI lh_XMemMapPhysicalPagesScatter(void** vas, ULONG_PTR coun
         bool ok = (pages && pages[i]) ? slot_map(*r, slot, pages[i]) : slot_to_placeholder(*r, slot);
         if (!ok) return FALSE;
     }
+    return TRUE;
+}
+
+// =====================================================================================
+// For the other Lockhart DLLs: which pagefile section (and offset) backs a mapped address.
+// d3d12_xs uses it to give the GPU a heap over the same memory the game writes through.
+// `contiguous` receives how many bytes from `va` continue linearly in the same section.
+// =====================================================================================
+LH_EXPORT(lh_LockhartLookup, "LockhartLookup")
+extern "C" BOOL WINAPI lh_LockhartLookup(const void* va, HANDLE* section, uint64_t* offset, uint64_t* sectionSize,
+                                         uint64_t* contiguous) {
+    Lock l;
+    Reservation* r = find_res(va);
+    if (!r || r->pfns.size() != r->slots.size()) return FALSE;
+    size_t i = (size_t)(((const uint8_t*)va - r->base) / kPage);
+    if (r->slots[i] != View) return FALSE;
+    uint64_t pfn = r->pfns[i];
+    auto s = g_sections.find(pfn_section(pfn));
+    if (s == g_sections.end()) return FALSE;
+    uint64_t within = (uint64_t)(((const uint8_t*)va - r->base) % kPage);
+    size_t j = i + 1;
+    while (j < r->slots.size() && r->slots[j] == View && r->pfns[j] == pfn + (j - i)) j++;
+    if (section) *section = s->second.handle;
+    if (offset) *offset = pfn_index(pfn) * kPage + within;
+    if (sectionSize) *sectionSize = s->second.pages * kPage;
+    if (contiguous) *contiguous = (j - i) * kPage - within;
     return TRUE;
 }
 
