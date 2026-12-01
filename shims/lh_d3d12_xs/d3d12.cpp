@@ -2575,3 +2575,33 @@ extern "C" BOOL WINAPI lh_LockhartFootprints(const D3D12_RESOURCE_DESC* xdesc, U
     if (total) *total = t;
     return t != UINT64_MAX;
 }
+
+// For xg_xs: 64 KB tiling of an Xbox texture desc (XGTextureAddressComputer slot 10, used for
+// the game's streamed / sparse textures, game+0x3441f0). Answered by the PC driver for a PC
+// reserved resource of the same texture; the output structs are D3D12's own
+// (D3D12_PACKED_MIP_INFO, D3D12_TILE_SHAPE, D3D12_SUBRESOURCE_TILING), which match XG's.
+// FALSE when PC can't make such a resource (then xg answers "all packed").
+LH_EXPORT(lh_LockhartResourceTiling, "LockhartResourceTiling")
+extern "C" BOOL WINAPI lh_LockhartResourceTiling(const D3D12_RESOURCE_DESC* xdesc, UINT* tiles, D3D12_PACKED_MIP_INFO* packed,
+                                                 D3D12_TILE_SHAPE* shape, UINT* count, UINT first,
+                                                 D3D12_SUBRESOURCE_TILING* tilings) {
+    if (!g_pcDevice || !xdesc || xdesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return FALSE;
+    D3D12_RESOURCE_DESC pc = pc_resource_desc(*xdesc);
+    pc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+    pc.Alignment = 0;
+    pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags & ~D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+    ID3D12Resource* r = nullptr;
+    if (FAILED(g_pcDevice->CreateReservedResource(&pc, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource),
+                                                  (void**)&r)) || !r) {
+        static volatile LONG bad = 0;
+        if (InterlockedIncrement(&bad) <= 10)
+            lh::log("XG tiling: PC refuses a reserved %llux%u texture (format %d, %u mips, layout 0x%x)", xdesc->Width,
+                    xdesc->Height, (int)xdesc->Format, (unsigned)xdesc->MipLevels, (unsigned)xdesc->Layout);
+        return FALSE;
+    }
+    UINT n = count ? *count : 0;
+    g_pcDevice->GetResourceTiling(r, tiles, packed, shape, count ? &n : nullptr, first, tilings);
+    if (count) *count = n;
+    r->Release();
+    return TRUE;
+}
