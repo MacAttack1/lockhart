@@ -761,7 +761,10 @@ HRESULT WINAPI Device_CreateDescriptorHeap(void* self, const XboxHeapDesc* x, RE
     d->increment = dev->GetDescriptorHandleIncrementSize(pc.Type);
     d->realCpuStart = h->GetCPUDescriptorHandleForHeapStart().ptr;
     d->gpuStart = (pc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) ? h->GetGPUDescriptorHandleForHeapStart().ptr : 0;
-    d->cpuStart = x->address ? x->address : d->realCpuStart;
+    // Some call sites pass the plain 16-byte PC desc; then the "address/size" fields are whatever
+    // follows on the stack. Trust the address only when the size matches the descriptor count.
+    const bool gameMemory = x->address && x->size == (uint64_t)x->NumDescriptors * d->increment;
+    d->cpuStart = gameMemory ? x->address : d->realCpuStart;
     AcquireSRWLockExclusive(&g_heapTableLock);
     g_heapsByCpu[d->cpuStart] = d;
     ReleaseSRWLockExclusive(&g_heapTableLock);
@@ -1131,9 +1134,9 @@ bool safe_read_bytes(void* dst, const void* src, size_t n) {
 struct SubInfo { uint16_t size, align; };
 const SubInfo kSub[] = {
     {8, 8},   {16, 8}, {16, 8}, {16, 8}, {16, 8}, {16, 8}, {16, 8},  // root sig, VS PS DS HS GS CS
-    {32, 8},  {264, 4}, {4, 4}, {40, 4}, {52, 4}, {16, 8}, {4, 4},   // SO, blend, mask, rast, DS, IL, IB cut
+    {32, 8},  {328, 4}, {4, 4}, {44, 4}, {52, 4}, {16, 8}, {4, 4},   // SO, blend (8 + 8x40), mask, rast (11 x 4), DS, IL, IB cut
     {4, 4},   {36, 4}, {4, 4}, {8, 4}, {4, 4}, {16, 8}, {4, 4},      // topology, RTV fmts, DSV fmt, sample, node, cached, flags
-    {56, 4},  {24, 8}, {0, 0}, {16, 8}, {16, 8}, {60, 4}, {40, 4},   // DS1, view inst, (23 unused), AS, MS, DS2, rast1
+    {56, 4},  {24, 8}, {0, 0}, {16, 8}, {16, 8}, {60, 4}, {44, 4},   // DS1, view inst, (23 unused), AS, MS, DS2, rast1
     {40, 4},                                                          // rast2
 };
 const char* kSubName[] = {"RootSig", "VS", "PS", "DS", "HS", "GS", "CS", "StreamOut", "Blend", "SampleMask",
@@ -1203,7 +1206,12 @@ HRESULT WINAPI Device_CreatePipelineState(void* self, const D3D12_PIPELINE_STATE
         if (type == 0) {  // root signature: our wrapper -> real
             void* w;
             memcpy(&w, p, 8);
-            IUnknown* r = real_of(w);
+            IUnknown* r = nullptr;
+            if (w && !safe_read_bytes(&r, lh::probe_data(w), sizeof(r))) {
+                if (verbose) lh::log("    root signature pointer %p is not readable - stream misparsed?", w);
+                parsed = false;
+                break;
+            }
             memcpy(p, &r, 8);
         } else if ((type >= 1 && type <= 6) || type == 24 || type == 25) {
             D3D12_SHADER_BYTECODE bc;
@@ -1214,9 +1222,8 @@ HRESULT WINAPI Device_CreatePipelineState(void* self, const D3D12_PIPELINE_STATE
                 describe_shader(kSubName[type], bc.pShaderBytecode, bc.BytecodeLength, verbose, &dxil);
                 allDxil = allDxil && dxil;
             }
-        } else if (verbose && type != 0) {
-            // (other subobjects pass through unchanged)
         }
+        if (verbose) lh::log("    +0x%03zx %s", off, kSubName[type]);
         off = (payload + kSub[type].size + 7) & ~(size_t)7;
     }
     HRESULT hr = E_FAIL;
