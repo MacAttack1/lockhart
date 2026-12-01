@@ -513,9 +513,24 @@ SRWLOCK g_heapLock = SRWLOCK_INIT;
 
 // Xbox GPU address -> PC GPU address, for every resource created at a game address. The game
 // puts its own (Xbox) addresses into views and commands; these get translated here.
-struct GpuRange { uint64_t size; uint64_t pcGpu; };
+struct GpuRange { uint64_t size; uint64_t pcGpu; ID3D12Resource* res; };
 SRWLOCK g_gpuLock = SRWLOCK_INIT;
 std::map<uint64_t, GpuRange> g_gpuRanges;
+// The PC resource containing an Xbox address, and the offset into it.
+ID3D12Resource* resource_at(uint64_t xbox, uint64_t* offset) {
+    ID3D12Resource* r = nullptr;
+    AcquireSRWLockShared(&g_gpuLock);
+    auto it = g_gpuRanges.upper_bound(xbox);
+    if (it != g_gpuRanges.begin()) {
+        --it;
+        if (xbox - it->first < it->second.size) {
+            r = it->second.res;
+            *offset = xbox - it->first;
+        }
+    }
+    ReleaseSRWLockShared(&g_gpuLock);
+    return r;
+}
 uint64_t pc_gpu_address(uint64_t xbox) {
     if (!xbox) return 0;
     uint64_t r = 0;
@@ -645,7 +660,7 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
     d->desc = *desc;
     AcquireSRWLockExclusive(&g_gpuLock);
     g_gpuRanges[address] = GpuRange{desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? desc->Width : info.SizeInBytes,
-                                    r->GetGPUVirtualAddress()};
+                                    r->GetGPUVirtualAddress(), r};
     ReleaseSRWLockExclusive(&g_gpuLock);
     *out = obj;
     return S_OK;
@@ -863,6 +878,59 @@ void WINAPI Device_CopyDescriptors(void* self, UINT nd, const uint64_t* dStarts,
     data<DeviceData>(self)->real->CopyDescriptors(nd, d.data(), dSizes, ns, s.data(), sSizes, pc_heap_type(type));
 }
 
+// device #70 (Xbox): create a shader resource view of memory given by GPU address rather than
+// by resource object. From game+0x5bdb950: arg1 is a D3D12_RESOURCE_DESC describing the memory
+// (a buffer of the right size), arg2 the usual SRV desc followed by the address at +0x28, arg3
+// the destination descriptor (then flushed with clwb by game+0x4ecc830).
+// PC: find the resource that holds that address and view it there; for buffers the address's
+// offset into the resource becomes extra FirstElement.
+struct XboxSrvDescWithAddress {
+    D3D12_SHADER_RESOURCE_VIEW_DESC view;
+    uint64_t address;
+};
+void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RESOURCE_DESC* rd,
+                                                      const XboxSrvDescWithAddress* x, uint64_t dest) {
+    static volatile LONG n = 0;
+    const bool verbose = InterlockedIncrement(&n) <= 30;
+    if (verbose && x && rd)
+        lh::log("device #70 SRV at address 0x%llx (memory: dim %d, %llu bytes; view: format %d, dimension %d)", x->address,
+                (int)rd->Dimension, rd->Width, (int)x->view.Format, (int)x->view.ViewDimension);
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    if (!x || !dest_ok(dest, h, "SRV (#70)")) return;
+    uint64_t offset = 0;
+    ID3D12Resource* r = resource_at(x->address, &offset);
+    if (!r) {
+        if (verbose) lh::log("  address 0x%llx is not inside any known resource - view left empty", x->address);
+        return;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC v = x->view;
+    if (offset) {
+        if (v.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
+            if (verbose) lh::log("  texture view at offset 0x%llx inside a resource - not supported yet", offset);
+            return;
+        }
+        UINT stride = v.Buffer.StructureByteStride ? v.Buffer.StructureByteStride
+                    : (v.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4 : 0;
+        if (!stride) {
+            // Typed buffer: element size from the format (common 4/8/16-byte formats).
+            switch (v.Format) {
+                case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT: stride = 16; break;
+                case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R16G16B16A16_FLOAT:
+                case DXGI_FORMAT_R16G16B16A16_UINT: stride = 8; break;
+                case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16_FLOAT: stride = 2; break;
+                case DXGI_FORMAT_R8_UINT: stride = 1; break;
+                default: stride = 4;
+            }
+        }
+        if (offset % stride) {
+            if (verbose) lh::log("  offset 0x%llx is not a multiple of the element size %u - view left empty", offset, stride);
+            return;
+        }
+        v.Buffer.FirstElement += offset / stride;
+    }
+    data<DeviceData>(self)->real->CreateShaderResourceView(r, &v, h);
+}
+
 // device #16 CreateRootSignature(nodeMask, blob, size, riid, &root). The blob comes from the
 // game's compiled shaders; PC accepts standard serialized root signatures. Logged either way.
 HRESULT WINAPI Device_CreateRootSignature(void* self, UINT, const void* blob, SIZE_T size, REFIID, void** out) {
@@ -961,6 +1029,7 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         vt[22] = (void*)&Device_CreateSampler;
         vt[23] = (void*)&Device_CopyDescriptors;
         vt[24] = (void*)&Device_CopyDescriptorsSimple;
+        vt[70] = (void*)&Device_CreateShaderResourceViewAtAddress;
         g_heapVt = lh::probe_vtable_copy();
         g_heapVt[6] = (void*)&Object_SetName;
         g_heapVt[8] = (void*)&Heap_GetDesc;
