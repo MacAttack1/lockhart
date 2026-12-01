@@ -35,6 +35,71 @@ inline void* g_readTramp = nullptr;
 inline thread_local int t_inLoad = 0;
 inline void* g_blobTramp = nullptr;
 inline void* g_stageTramp[5] = {};
+
+// Write watch: the bytes a stage loader just read (e7 dc ... compressed shader) are found
+// replaced a few ms later. Make their pages read-only; every write to them faults here, gets
+// logged (writer address + game return addresses on the stack), is let through by opening the
+// page for one instruction (trap flag), and the page is closed again.
+constexpr int kWatchPages = 16;
+inline volatile uint64_t g_watch[kWatchPages] = {};
+inline volatile LONG g_watchCount = 0;
+inline thread_local uint64_t t_reprotect = 0;
+
+inline bool watched(uint64_t page) {
+    for (int i = 0; i < kWatchPages; i++)
+        if (g_watch[i] == page) return true;
+    return false;
+}
+inline void watch_range(uint64_t at, size_t n) {
+    for (uint64_t page = at & ~0xfffull; page < at + n; page += 0x1000) {
+        if (watched(page)) continue;
+        const LONG k = InterlockedIncrement(&g_watchCount) - 1;
+        if (k >= kWatchPages) return;
+        g_watch[k] = page;
+        DWORD old;
+        VirtualProtect((void*)page, 0x1000, PAGE_READONLY, &old);
+        log("probe: watching writes to page %016llx (shader bytes just loaded there)", (unsigned long long)page);
+    }
+}
+inline LONG CALLBACK watch_handler(EXCEPTION_POINTERS* ep) {
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    CONTEXT* c = ep->ContextRecord;
+    if (code == EXCEPTION_SINGLE_STEP && t_reprotect) {
+        DWORD old;
+        VirtualProtect((void*)t_reprotect, 0x1000, PAGE_READONLY, &old);
+        t_reprotect = 0;
+        c->EFlags &= ~0x100u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (code != EXCEPTION_ACCESS_VIOLATION || ep->ExceptionRecord->NumberParameters < 2 ||
+        ep->ExceptionRecord->ExceptionInformation[0] != 1)
+        return EXCEPTION_CONTINUE_SEARCH;
+    const uint64_t addr = ep->ExceptionRecord->ExceptionInformation[1], page = addr & ~0xfffull;
+    if (!watched(page)) return EXCEPTION_CONTINUE_SEARCH;
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 60) {
+        char where[300];
+        describe_address((const void*)c->Rip, where, sizeof(where));
+        char callers[200] = "";
+        size_t k = 0;
+        const uint64_t lo = (uint64_t)g_image, hi = lo + 0xa000000;
+        int found = 0;
+        for (int i = 0; i < 64 && found < 4; i++) {
+            const uint64_t v = read_u64(c->Rsp + 8 * i);
+            if (v > lo + 0x1000 && v < hi) {
+                k += snprintf(callers + k, sizeof(callers) - k, " game+0x%llx", (unsigned long long)(v - lo));
+                found++;
+            }
+        }
+        log("probe: write to watched %016llx (thread %lu) at %s; game addresses on stack:%s", (unsigned long long)addr,
+            GetCurrentThreadId(), where, callers);
+    }
+    DWORD old;
+    VirtualProtect((void*)page, 0x1000, PAGE_READWRITE, &old);
+    t_reprotect = page;
+    c->EFlags |= 0x100u;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
 // TLS slot that is non-zero while the game reads a shader's bytes lazily (game+0x86f8e0); other
 // DLLs (DirectStorage) find the slot number in the LH_PROBE_TLS environment variable.
 inline DWORD g_lazyTls = TLS_OUT_OF_INDEXES;
@@ -230,6 +295,10 @@ inline void* stage_hook(void* stream, void* base, unsigned size, unsigned char f
     const uint64_t st = (uint64_t)stream;
     const uint32_t cursor = (uint32_t)(read_u64(st + 0x20) & 0xffffffff);
     void* r = ((StageFn)g_stageTramp[I])(stream, base, size, flag, flag2, a6);
+    if (r && !base) {  // bytes read from the stream into a new buffer: watch it
+        const uint64_t code = read_u64((uint64_t)r + 8);
+        if (code) watch_range(code, size);
+    }
     static volatile LONG n = 0;
     if (InterlockedIncrement(&n) <= 30) {
         const uint64_t sh = (uint64_t)r, code = read_u64(sh + 8);
@@ -301,6 +370,7 @@ inline void install_game_probes() {
     static const uint8_t load[] = {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54};
     g_openTramp = hook(sp, 0x247b530, open, sizeof(open), (void*)&open_hook, "effect open");
     g_loadTramp = hook(sp, 0x247b6c0, load, sizeof(load), (void*)&load_hook, "effect load");
+    AddVectoredExceptionHandler(1, watch_handler);
     g_lazyTls = TlsAlloc();
     if (g_lazyTls != TLS_OUT_OF_INDEXES) {
         char num[16];
