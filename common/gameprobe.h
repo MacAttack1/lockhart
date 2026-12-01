@@ -9,6 +9,11 @@
 //   game+0x1d65750  build a program from up to 5 shaders (null when the program's check fails)
 //   game+0x2476e20  check a program: find its root signature (false on failure)
 //   game+0x0fa09f0  make the root signature from a shader container's PRIV part (HRESULT)
+// The last run showed the containers are not DXBC at all (bytes like 2a 18 19 18 ...): the
+// shader bytecode pointers point into the effect file's bytes in memory, so also log where
+// effects are opened and loaded from:
+//   game+0x247b530  open an effect by name object (sscanf "%p" of the in-memory file)
+//   game+0x247b6c0  load an effect (stream, file bytes in memory)
 #pragma once
 #include "lhlog.h"
 #include "cpucompat.h"
@@ -24,6 +29,8 @@ inline uint8_t* g_image = nullptr;
 inline void* g_buildTramp = nullptr;
 inline void* g_checkTramp = nullptr;
 inline void* g_rootTramp = nullptr;
+inline void* g_openTramp = nullptr;
+inline void* g_loadTramp = nullptr;
 
 // One line per shader object: pointer, hash (+0x18), bytecode (+0x8) and its first 4 bytes.
 inline void describe_shader(const char* name, uint64_t s) {
@@ -44,7 +51,7 @@ inline void* build_hook(void* a, void* b, void* c, void* d, void* e, void* f, vo
     const LONG n = InterlockedIncrement(&calls);
     if (!r) {
         const LONG k = InterlockedIncrement(&nulls);
-        if (k <= 12) {
+        if (k <= 6) {
             char where[300];
             describe_address(_ReturnAddress(), where, sizeof(where));
             log("probe: program build #%ld returned null (null #%ld, called from %s)", n, k, where);
@@ -63,7 +70,7 @@ typedef unsigned char (*CheckFn)(void*);
 inline unsigned char check_hook(void* program) {
     static volatile LONG fails = 0;
     const unsigned char ok = ((CheckFn)g_checkTramp)(program);
-    if (!ok && InterlockedIncrement(&fails) <= 12) {
+    if (!ok && InterlockedIncrement(&fails) <= 3) {
         const uint64_t p = (uint64_t)program;
         log("probe: program check failed for %016llx (root signature at +0x80: %016llx)", (unsigned long long)p,
             (unsigned long long)read_u64(p + 0x80));
@@ -77,7 +84,7 @@ inline HRESULT root_hook(int node, const void* blob, void* out) {
     static volatile LONG calls = 0, fails = 0;
     const HRESULT hr = ((RootFn)g_rootTramp)(node, blob, out);
     const LONG n = InterlockedIncrement(&calls);
-    if (FAILED(hr) && InterlockedIncrement(&fails) <= 12) {
+    if (FAILED(hr) && InterlockedIncrement(&fails) <= 4) {
         log("probe: root signature from shader container #%ld failed 0x%08lX (node %d, container %p)", n,
             (unsigned long)hr, node, blob);
         dump_memory("container", (uint64_t)blob, 0x40);
@@ -98,6 +105,45 @@ inline HRESULT root_hook(int node, const void* blob, void* out) {
         log("probe: root signature from shader container #%ld -> 0x%08lX", n, (unsigned long)hr);
     }
     return hr;
+}
+
+// Printable copy of up to n bytes at p (non-printable bytes become '.').
+inline void printable(uint64_t p, size_t n, char* out) {
+    uint8_t b[128] = {};
+    SIZE_T got = 0;
+    if (n > sizeof(b)) n = sizeof(b);
+    if (!p || !ReadProcessMemory(GetCurrentProcess(), (const void*)p, b, n, &got)) got = 0;
+    for (size_t i = 0; i < got; i++) out[i] = b[i] >= 32 && b[i] < 127 ? (char)b[i] : '.';
+    out[got] = 0;
+}
+
+// game+0x247b530: open an effect by name object (text at +8 holds "%p" of the file in memory).
+typedef void* (*OpenFn)(void*, unsigned);
+inline void* open_hook(void* name, unsigned flag) {
+    static volatile LONG n = 0;
+    void* r = ((OpenFn)g_openTramp)(name, flag);
+    if (InterlockedIncrement(&n) <= 40) {
+        char text[129];
+        printable((uint64_t)name, 96, text);
+        log("probe: effect open (flag %u) -> %p, name object: %s", flag, r, text);
+    }
+    return r;
+}
+
+// game+0x247b6c0: load an effect from a stream; r8 = the file's bytes in memory (or null).
+typedef unsigned char (*LoadFn)(void*, void*, void*, unsigned, void*, void*);
+inline unsigned char load_hook(void* effect, void* stream, void* base, unsigned size, void* a5, void* a6) {
+    static volatile LONG n = 0;
+    const LONG k = InterlockedIncrement(&n);
+    if (k <= 40) {
+        log("probe: effect load #%ld: effect %p, stream %p, file bytes in memory %p, value %u, extra %p %p", k, effect,
+            stream, base, size, a5, a6);
+        dump_memory("stream", (uint64_t)stream, 0x40);
+        if (base) dump_memory("file bytes", (uint64_t)base, 0x40);
+    }
+    const unsigned char ok = ((LoadFn)g_loadTramp)(effect, stream, base, size, a5, a6);
+    if (k <= 40) log("probe: effect load #%ld -> %u", k, ok);
+    return ok;
 }
 
 // Hook the function at rva whose first `len` bytes must equal `expect` (whole instructions,
@@ -149,6 +195,12 @@ inline void install_game_probes() {
     g_buildTramp = hook(sp, 0x1d65750, build, sizeof(build), (void*)&build_hook, "program build");
     g_checkTramp = hook(sp, 0x2476e20, check, sizeof(check), (void*)&check_hook, "program check");
     g_rootTramp = hook(sp, 0x0fa09f0, build, sizeof(build), (void*)&root_hook, "root signature from container");
+    // push r15; push r14; push rsi; push rdi; push rbp
+    static const uint8_t open[] = {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55};
+    // push rbp; push r15; push r14; push r13; push r12
+    static const uint8_t load[] = {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54};
+    g_openTramp = hook(sp, 0x247b530, open, sizeof(open), (void*)&open_hook, "effect open");
+    g_loadTramp = hook(sp, 0x247b6c0, load, sizeof(load), (void*)&load_hook, "effect load");
     DWORD old;
     VirtualProtect(stubs, 0x1000, PAGE_EXECUTE_READ, &old);
     FlushInstructionCache(GetCurrentProcess(), stubs, 0x1000);
