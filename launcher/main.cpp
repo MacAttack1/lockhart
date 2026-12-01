@@ -1,5 +1,6 @@
 // lockhart.exe - sets up, checks and launches the game with Lockhart's replacement DLLs.
 //
+//   lockhart selftest                test Lockhart's DLLs on this PC (no game needed)
 //   lockhart install <game folder>   copy Lockhart's DLLs into the game folder
 //                                    (any Xbox DLLs already there are moved to _xbox_originals\)
 //   lockhart check   <game folder>   list every function the game needs that Windows/Lockhart can't provide
@@ -7,8 +8,13 @@
 //
 // Options:  --exe <name>   game executable (default game_scarlett_master.exe)
 //           --continue     unimplemented Xbox functions return 0 instead of stopping the game
+//           --trace        log every memory call (large log; for diagnosing memory problems)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <cstdio>
 #include <cwctype>
@@ -19,6 +25,8 @@
 static const wchar_t* kShimDlls[] = {
 #include "shims.inc"
 };
+// Lockhart DLLs that don't replace an Xbox DLL (loaded through xmem.dll's redirects).
+static const wchar_t* kExtraDlls[] = {L"lockhart_xgameruntime.dll"};
 static const wchar_t* kDefaultExe = L"game_scarlett_master.exe";
 
 // ------------------------------------------------------------------ small helpers
@@ -111,6 +119,7 @@ done:
 }
 
 // ------------------------------------------------------------------ check
+static int check_environment(const std::wstring& game);
 // Resolves each import the way Windows will: game folder first, then the system.
 // DLLs found in the game folder are checked recursively (they may be Xbox builds too).
 static int check(const std::wstring& game, const std::wstring& exe, bool verbose) {
@@ -164,7 +173,53 @@ static int check(const std::wstring& game, const std::wstring& exe, bool verbose
         }
     }
     wprintf(L"\nResult: %d missing DLLs, %d missing functions.\n", missing_dlls, missing_funcs);
-    return (missing_dlls || missing_funcs) ? 1 : 0;
+    int env_problems = check_environment(game);
+    return (missing_dlls || missing_funcs || env_problems) ? 1 : 0;
+}
+
+
+// ------------------------------------------------------------------ PC prerequisites
+static bool system_file(const wchar_t* name) {
+    wchar_t p[MAX_PATH];
+    GetSystemDirectoryW(p, MAX_PATH);
+    return exists(join(p, name));
+}
+
+static int check_environment(const std::wstring& game) {
+    int problems = 0;
+    wprintf(L"\nPC prerequisites:\n");
+    typedef LONG(WINAPI * RtlGetVersionFn)(OSVERSIONINFOW*);
+    OSVERSIONINFOW v{sizeof(v)};
+    if (auto f = (RtlGetVersionFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")) f(&v);
+    bool winok = v.dwMajorVersion > 10 || (v.dwMajorVersion == 10 && v.dwBuildNumber >= 17134);
+    wprintf(L"  %-8s Windows %lu.%lu build %lu %s\n", winok ? L"ok" : L"PROBLEM", v.dwMajorVersion, v.dwMinorVersion,
+            v.dwBuildNumber, winok ? L"" : L"(Windows 10 version 1803 or newer is required)");
+    problems += !winok;
+    struct Req { const wchar_t* file; const wchar_t* what; const wchar_t* fix; bool required; };
+    const Req reqs[] = {
+        {L"xgameruntime.dll", L"Gaming Runtime (Gaming Services)", L"install the Xbox app from the Microsoft Store and sign in once", true},
+        {L"GameInput.dll", L"GameInput (controller input)", L"install the GameInput redistributable (Microsoft.GameInput)", true},
+        {L"d3d12.dll", L"Direct3D 12", L"update Windows", true},
+        {L"vcruntime140.dll", L"Visual C++ 2015-2022 runtime", L"install the Microsoft Visual C++ Redistributable (x64)", false},
+    };
+    for (auto& r : reqs) {
+        bool ok = system_file(r.file);
+        wprintf(L"  %-8s %s%s%s\n", ok ? L"ok" : (r.required ? L"PROBLEM" : L"note"), r.what, ok ? L"" : L" - ",
+                ok ? L"" : r.fix);
+        if (!ok && r.required) problems++;
+    }
+    const wchar_t* configs[] = {L"MicrosoftGame.config", L"appxmanifest.xml", L"AppxManifest.xml"};
+    bool any = false;
+    for (auto c : configs)
+        if (exists(join(game, c))) {
+            wprintf(L"  ok       game folder has %s\n", c);
+            any = true;
+        }
+    if (!any) wprintf(L"  note     no MicrosoftGame.config in the game folder (the Gaming Runtime may need it)\n");
+    bool proxy = exists(join(game, L"lockhart_xgameruntime.dll"));
+    wprintf(L"  %-8s Lockhart Gaming Runtime pass-through %s\n", proxy ? L"ok" : L"note",
+            proxy ? L"installed" : L"not installed (run: lockhart install)");
+    return problems;
 }
 
 // ------------------------------------------------------------------ install
@@ -194,6 +249,15 @@ static int install(const std::wstring& game) {
         }
         copied++;
     }
+    for (auto dll : kExtraDlls) {
+        std::wstring from = join(src, dll), to = join(game, dll);
+        if (!exists(from)) { wprintf(L"  !! %s not built (expected in %s)\n", dll, src.c_str()); return 1; }
+        if (!CopyFileW(from.c_str(), to.c_str(), FALSE)) {
+            wprintf(L"  !! copy failed for %s (error %lu)\n", dll, GetLastError());
+            return 1;
+        }
+        copied++;
+    }
     HANDLE h = CreateFileW(marker.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr);
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     wprintf(L"Installed %d Lockhart DLLs into %s\n", copied, game.c_str());
@@ -201,7 +265,7 @@ static int install(const std::wstring& game) {
 }
 
 // ------------------------------------------------------------------ run
-static int run(const std::wstring& game, const std::wstring& exe, bool cont) {
+static int run(const std::wstring& game, const std::wstring& exe, bool cont, bool trace) {
     wprintf(L"Pre-flight check:\n");
     if (check(game, exe, false) != 0)
         wprintf(L"\nSome pieces are missing; starting anyway so the log shows how far it gets.\n");
@@ -210,6 +274,7 @@ static int run(const std::wstring& game, const std::wstring& exe, bool cont) {
     DeleteFileW(log.c_str());
     SetEnvironmentVariableW(L"LH_LOG", log.c_str());
     SetEnvironmentVariableW(L"LH_CONTINUE", cont ? L"1" : nullptr);
+    SetEnvironmentVariableW(L"LH_XMEM_TRACE", trace ? L"1" : nullptr);
 
     std::wstring cmd = L"\"" + join(game, exe) + L"\"";
     STARTUPINFOW si{sizeof(si)};
@@ -234,22 +299,27 @@ static int run(const std::wstring& game, const std::wstring& exe, bool cont) {
 }
 
 // ------------------------------------------------------------------ main
+int selftest(const std::wstring& shim_dir);  // selftest.cpp
+
 int wmain(int argc, wchar_t** argv) {
     std::wstring cmdname = argc > 1 ? lower(argv[1]) : L"";
+    if (cmdname == L"selftest") return selftest(join(exe_dir(), L"shims"));
     std::wstring game, exe = kDefaultExe;
-    bool cont = false, verbose = false;
+    bool cont = false, verbose = false, trace = false;
     for (int i = 2; i < argc; i++) {
         std::wstring a = argv[i];
         if (a == L"--exe" && i + 1 < argc) exe = argv[++i];
         else if (a == L"--continue") cont = true;
         else if (a == L"--verbose") verbose = true;
+        else if (a == L"--trace") trace = true;
         else game = a;
     }
     if (cmdname.empty() || game.empty()) {
         wprintf(L"Lockhart - run the Xbox Series build on PC\n\n"
+                L"  lockhart selftest                 (tests Lockhart on this PC, no game needed)\n"
                 L"  lockhart install <game folder>\n"
                 L"  lockhart check   <game folder> [--verbose]\n"
-                L"  lockhart run     <game folder> [--continue]\n"
+                L"  lockhart run     <game folder> [--continue] [--trace]\n"
                 L"Options: --exe <name>  (default %s)\n", kDefaultExe);
         return 2;
     }
@@ -259,7 +329,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (cmdname == L"install") return install(game);
     if (cmdname == L"check") return check(game, exe, verbose);
-    if (cmdname == L"run") return run(game, exe, cont);
+    if (cmdname == L"run") return run(game, exe, cont, trace);
     wprintf(L"Unknown command: %s\n", cmdname.c_str());
     return 2;
 }

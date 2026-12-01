@@ -4,24 +4,24 @@ Generated from `game_scarlett_master.exe` (build timestamp 0x6AF783D4) by `tools
 
 - **587** imported functions across **68** DLLs
 - **477** load straight from Windows (56 DLLs)
-- **110** are Xbox-only and go through Lockhart shims — **11 implemented**
+- **110** are Xbox-only and go through Lockhart shims — **59 implemented**
 
 ## Xbox-only DLLs
 
 | Area | Xbox DLL | Source | Done | Plan |
 |---|---|---|---|---|
-| Audio | `AcpHal.dll` | `shims/lh_acphal` | 0/9 | Audio processor memory/heap -> normal heap |
-| Audio | `chad.dll` | `shims/lh_chad` | 0/5 | Xbox hardware DSP -> software mixer |
-| Audio | `xapu.dll` | `shims/lh_xapu` | 0/5 | Xbox audio processor queue -> software |
-| Graphics | `d3d12_xs.dll` | `shims/lh_d3d12_xs` | 0/3 | Translate Xbox D3D12 (D3D12.X) to PC D3D12; shader translation + cache |
+| Audio | `AcpHal.dll` | `shims/lh_acphal` | 0/9 | Required at startup (failure asserts). Next: emulate audio-processor heap + shape contexts |
+| Audio | `chad.dll` | `shims/lh_chad` | 0/5 | Next: software DSP |
+| Audio | `xapu.dll` | `shims/lh_xapu` | 0/5 | Required at startup (XApuConnect). Next: software command queue |
+| Graphics | `d3d12_xs.dll` | `shims/lh_d3d12_xs` | 3/3 | Entry points done; the device is a probe that logs the methods the game needs. Next: real device over PC D3D12, shader translation + cache |
 | Input | `GameInput.dll` | `shims/lh_gameinput` | 1/1 | Forward to the PC GameInput runtime |
-| Memory | `xmem.dll` | `shims/lh_xmem` | 10/12 | Emulate physical-page allocation on VirtualAlloc; budget for 6 GB VRAM |
-| Online | `libHttpClient.GDK.dll` | `shims/lh_httpclient` | 0/38 | Offline: every request fails cleanly |
+| Memory | `xmem.dll` | `shims/lh_xmem` | 12/12 | Emulate physical-page allocation on VirtualAlloc; budget for 6 GB VRAM |
+| Online | `libHttpClient.GDK.dll` | `shims/lh_httpclient` | 38/38 | Offline: every request fails cleanly |
 | Ray tracing | `XboxBvhBuilder.dll` | `shims/lh_xboxbvh` | 0/7 | Disabled on laptop profile; no-op builds |
-| Storage | `XCRDAPI.dll` | `shims/lh_xcrdapi` | 0/1 | Xbox DirectStorage -> PC DirectStorage / plain async file IO over converted data |
+| Storage | `XCRDAPI.dll` | `shims/lh_xcrdapi` | 1/1 | Factory is a probe (staging-size call accepted). Next: queues/files over Win32 async IO and converted data |
 | Textures | `xg_xs.dll` | `shims/lh_xg_xs` | 0/2 | Xbox texture tiling info; textures are pre-converted so mostly linear layouts |
-| Upscaling | `amd_fidelityfx_loader_xbox.dll` | `shims/lh_ffx` | 0/4 | Route to PC FidelityFX (FSR) runtime |
-| Video | `Bink2Scarlett.dll` | `shims/lh_bink` | 0/23 | Skip videos for now (report "finished") |
+| Upscaling | `amd_fidelityfx_loader_xbox.dll` | `shims/lh_ffx` | 4/4 | Reports no upscaler (documented ffx-api answer). Next: forward to AMD PC FidelityFX DLL |
+| Video | `Bink2Scarlett.dll` | `shims/lh_bink` | 0/23 | Soft stubs: every call returns 0 (no video), logged once |
 
 ## Xbox functions
 
@@ -51,9 +51,9 @@ Generated from `game_scarlett_master.exe` (build timestamp 0x6AF783D4) by `tools
 - [ ] `XApuGetResultCount`
 
 ### `d3d12_xs.dll` (`shims/lh_d3d12_xs`)
-- [ ] `D3D12ConfigureVirtualMemoryX`
-- [ ] `D3D12SerializeVersionedRootSignature`
-- [ ] `D3D12XboxCreateDevice`
+- [x] `D3D12ConfigureVirtualMemoryX`
+- [x] `D3D12SerializeVersionedRootSignature`
+- [x] `D3D12XboxCreateDevice`
 
 ### `GameInput.dll` (`shims/lh_gameinput`)
 - [x] `#1`
@@ -65,52 +65,52 @@ Generated from `game_scarlett_master.exe` (build timestamp 0x6AF783D4) by `tools
 - [x] `XMemFree`
 - [x] `XMemFreeDefault`
 - [x] `XMemFreePhysicalPages`
-- [ ] `XMemGetWorkingSetStatistics`
+- [x] `XMemGetWorkingSetStatistics`
 - [x] `XMemIsToolsMemAvailable`
 - [x] `XMemMapPhysicalPages`
 - [x] `XMemMapPhysicalPagesScatter`
-- [ ] `XMemTransferMemory`
+- [x] `XMemTransferMemory`
 - [x] `XMemVirtualAlloc`
 
 ### `libHttpClient.GDK.dll` (`shims/lh_httpclient`)
-- [ ] `HCCleanupAsync`
-- [ ] `HCHttpCallCloseHandle`
-- [ ] `HCHttpCallCreate`
-- [ ] `HCHttpCallDuplicateHandle`
-- [ ] `HCHttpCallGetRequestUrl`
-- [ ] `HCHttpCallPerformAsync`
-- [ ] `HCHttpCallRequestGetHeaderAtIndex`
-- [ ] `HCHttpCallRequestGetNumHeaders`
-- [ ] `HCHttpCallRequestGetRequestBodyBytes`
-- [ ] `HCHttpCallRequestGetRetryAllowed`
-- [ ] `HCHttpCallRequestGetRetryCacheId`
-- [ ] `HCHttpCallRequestGetRetryDelay`
-- [ ] `HCHttpCallRequestGetTimeout`
-- [ ] `HCHttpCallRequestGetTimeoutWindow`
-- [ ] `HCHttpCallRequestGetUrl`
-- [ ] `HCHttpCallRequestSetHeader`
-- [ ] `HCHttpCallRequestSetRequestBodyBytes`
-- [ ] `HCHttpCallRequestSetRequestBodyString`
-- [ ] `HCHttpCallRequestSetRetryAllowed`
-- [ ] `HCHttpCallRequestSetRetryCacheId`
-- [ ] `HCHttpCallRequestSetRetryDelay`
-- [ ] `HCHttpCallRequestSetTimeout`
-- [ ] `HCHttpCallRequestSetTimeoutWindow`
-- [ ] `HCHttpCallRequestSetUrl`
-- [ ] `HCHttpCallResponseGetHeader`
-- [ ] `HCHttpCallResponseGetHeaderAtIndex`
-- [ ] `HCHttpCallResponseGetNetworkErrorCode`
-- [ ] `HCHttpCallResponseGetNumHeaders`
-- [ ] `HCHttpCallResponseGetPlatformNetworkErrorMessage`
-- [ ] `HCHttpCallResponseGetResponseBodyBytes`
-- [ ] `HCHttpCallResponseGetResponseBodyBytesSize`
-- [ ] `HCHttpCallResponseGetResponseString`
-- [ ] `HCHttpCallResponseGetStatusCode`
-- [ ] `HCHttpCallSetTracing`
-- [ ] `HCInitialize`
-- [ ] `HCSettingsGetTraceLevel`
-- [ ] `HCTraceImplMessage`
-- [ ] `HCTraceSetEtwEnabled`
+- [x] `HCCleanupAsync`
+- [x] `HCHttpCallCloseHandle`
+- [x] `HCHttpCallCreate`
+- [x] `HCHttpCallDuplicateHandle`
+- [x] `HCHttpCallGetRequestUrl`
+- [x] `HCHttpCallPerformAsync`
+- [x] `HCHttpCallRequestGetHeaderAtIndex`
+- [x] `HCHttpCallRequestGetNumHeaders`
+- [x] `HCHttpCallRequestGetRequestBodyBytes`
+- [x] `HCHttpCallRequestGetRetryAllowed`
+- [x] `HCHttpCallRequestGetRetryCacheId`
+- [x] `HCHttpCallRequestGetRetryDelay`
+- [x] `HCHttpCallRequestGetTimeout`
+- [x] `HCHttpCallRequestGetTimeoutWindow`
+- [x] `HCHttpCallRequestGetUrl`
+- [x] `HCHttpCallRequestSetHeader`
+- [x] `HCHttpCallRequestSetRequestBodyBytes`
+- [x] `HCHttpCallRequestSetRequestBodyString`
+- [x] `HCHttpCallRequestSetRetryAllowed`
+- [x] `HCHttpCallRequestSetRetryCacheId`
+- [x] `HCHttpCallRequestSetRetryDelay`
+- [x] `HCHttpCallRequestSetTimeout`
+- [x] `HCHttpCallRequestSetTimeoutWindow`
+- [x] `HCHttpCallRequestSetUrl`
+- [x] `HCHttpCallResponseGetHeader`
+- [x] `HCHttpCallResponseGetHeaderAtIndex`
+- [x] `HCHttpCallResponseGetNetworkErrorCode`
+- [x] `HCHttpCallResponseGetNumHeaders`
+- [x] `HCHttpCallResponseGetPlatformNetworkErrorMessage`
+- [x] `HCHttpCallResponseGetResponseBodyBytes`
+- [x] `HCHttpCallResponseGetResponseBodyBytesSize`
+- [x] `HCHttpCallResponseGetResponseString`
+- [x] `HCHttpCallResponseGetStatusCode`
+- [x] `HCHttpCallSetTracing`
+- [x] `HCInitialize`
+- [x] `HCSettingsGetTraceLevel`
+- [x] `HCTraceImplMessage`
+- [x] `HCTraceSetEtwEnabled`
 
 ### `XboxBvhBuilder.dll` (`shims/lh_xboxbvh`)
 - [ ] `??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z`
@@ -122,17 +122,17 @@ Generated from `game_scarlett_master.exe` (build timestamp 0x6AF783D4) by `tools
 - [ ] `?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z`
 
 ### `XCRDAPI.dll` (`shims/lh_xcrdapi`)
-- [ ] `DStorageGetFactory`
+- [x] `DStorageGetFactory`
 
 ### `xg_xs.dll` (`shims/lh_xg_xs`)
 - [ ] `XGCreateTextureComputer`
 - [ ] `XGSuggestSwizzleMode`
 
 ### `amd_fidelityfx_loader_xbox.dll` (`shims/lh_ffx`)
-- [ ] `ffxCreateContext`
-- [ ] `ffxDestroyContext`
-- [ ] `ffxDispatch`
-- [ ] `ffxQuery`
+- [x] `ffxCreateContext`
+- [x] `ffxDestroyContext`
+- [x] `ffxDispatch`
+- [x] `ffxQuery`
 
 ### `Bink2Scarlett.dll` (`shims/lh_bink`)
 - [ ] `BinkClose`

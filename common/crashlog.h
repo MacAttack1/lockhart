@@ -1,0 +1,152 @@
+// crashlog.h - crash and exception reporting for Lockhart.
+// Installed once per process (from xmem.dll, which the game always loads).
+// Writes to lockhart.log:
+//   * a session header (Windows build, RAM, CPU, game exe build stamp)
+//   * every serious exception (access violation, int3 assert, illegal instruction, ...)
+//     with the faulting address as  game+0xRVA  and a stack trace walked with unwind data
+//   * a minidump (lockhart_crash.dmp) the first time an exception looks fatal
+// Game addresses are printed relative to the exe so they can be looked up in the binary
+// (address in the disassembly = 0x140000000 + RVA).
+#pragma once
+#include "lhlog.h"
+#include <intrin.h>
+
+namespace lh {
+
+inline void describe_address(const void* addr, char* out, size_t n) {
+    HMODULE mod = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)addr, &mod) && mod) {
+        char path[MAX_PATH] = "?";
+        GetModuleFileNameA(mod, path, MAX_PATH);
+        const char* name = strrchr(path, '\\');
+        name = name ? name + 1 : path;
+        if (mod == GetModuleHandleW(nullptr)) name = "game";
+        _snprintf_s(out, n, _TRUNCATE, "%s+0x%llx", name, (unsigned long long)((const char*)addr - (const char*)mod));
+    } else {
+        _snprintf_s(out, n, _TRUNCATE, "0x%p", addr);
+    }
+}
+
+inline void log_stack(CONTEXT ctx, int max_frames = 24) {
+    for (int i = 0; i < max_frames && ctx.Rip; i++) {
+        char where[300];
+        describe_address((void*)ctx.Rip, where, sizeof(where));
+        log("    #%02d %s", i, where);
+        DWORD64 image = 0;
+        PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(ctx.Rip, &image, nullptr);
+        if (!fe) {  // leaf function: return address is on top of the stack
+            if (!ctx.Rsp || IsBadReadPtr((void*)ctx.Rsp, 8)) break;
+            ctx.Rip = *(DWORD64*)ctx.Rsp;
+            ctx.Rsp += 8;
+        } else {
+            void* handler_data = nullptr;
+            DWORD64 establisher = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, ctx.Rip, fe, &ctx, &handler_data, &establisher, nullptr);
+        }
+    }
+}
+
+inline void write_minidump(EXCEPTION_POINTERS* ep) {
+    typedef BOOL(WINAPI * MiniDumpWriteDumpFn)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
+    HMODULE dbg = LoadLibraryW(L"dbghelp.dll");
+    auto fn = dbg ? (MiniDumpWriteDumpFn)GetProcAddress(dbg, "MiniDumpWriteDump") : nullptr;
+    if (!fn) return;
+    wchar_t path[MAX_PATH];
+    wcscpy_s(path, log_path());
+    wchar_t* slash = wcsrchr(path, L'\\');
+    wcscpy_s(slash ? slash + 1 : path, MAX_PATH - (slash ? (slash + 1 - path) : 0), L"lockhart_crash.dmp");
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+#pragma pack(push, 4)  // MINIDUMP_EXCEPTION_INFORMATION is 4-byte packed in dbghelp.h
+    struct {
+        DWORD ThreadId;
+        EXCEPTION_POINTERS* ExceptionPointers;
+        BOOL ClientPointers;
+    } info{GetCurrentThreadId(), ep, FALSE};
+#pragma pack(pop)
+    static_assert(sizeof(info) == 16, "MINIDUMP_EXCEPTION_INFORMATION layout");
+    // MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory: small (a few MB) but has every stack
+    BOOL ok = fn(GetCurrentProcess(), GetCurrentProcessId(), f, 0x1000 | 0x40, &info, nullptr, nullptr);
+    CloseHandle(f);
+    log(ok ? "  minidump written: %ls" : "  minidump failed: %ls", path);
+}
+
+inline const char* exception_name(DWORD code) {
+    switch (code) {
+        case EXCEPTION_ACCESS_VIOLATION: return "ACCESS_VIOLATION";
+        case EXCEPTION_BREAKPOINT: return "BREAKPOINT (int3 / assert)";
+        case EXCEPTION_ILLEGAL_INSTRUCTION: return "ILLEGAL_INSTRUCTION";
+        case EXCEPTION_PRIV_INSTRUCTION: return "PRIVILEGED_INSTRUCTION";
+        case EXCEPTION_INT_DIVIDE_BY_ZERO: return "INT_DIVIDE_BY_ZERO";
+        case EXCEPTION_STACK_OVERFLOW: return "STACK_OVERFLOW";
+        case EXCEPTION_IN_PAGE_ERROR: return "IN_PAGE_ERROR";
+        case EXCEPTION_DATATYPE_MISALIGNMENT: return "DATATYPE_MISALIGNMENT";
+        case 0xE06D7363: return "C++ exception";
+        case 0xC0000409: return "STACK_BUFFER_OVERRUN / fast fail";
+        default: return "exception";
+    }
+}
+
+inline LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* ep) {
+    static volatile LONG serious = 0, cpp = 0, dumped = 0;
+    static thread_local bool inside = false;
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    // Ignore the normal, harmless traffic: debug strings, thread naming, RPC, CLR, etc.
+    if (code == 0x40010006 || code == 0x4001000A || code == 0x406D1388 || code == 0x000006BA || code == 0xE0434352)
+        return EXCEPTION_CONTINUE_SEARCH;
+    const bool is_cpp = code == 0xE06D7363;
+    if (is_cpp ? InterlockedIncrement(&cpp) > 10 : InterlockedIncrement(&serious) > 40) return EXCEPTION_CONTINUE_SEARCH;
+    if ((code & 0xF0000000) != 0xC0000000 && code != EXCEPTION_BREAKPOINT && !is_cpp) return EXCEPTION_CONTINUE_SEARCH;
+    if (inside) return EXCEPTION_CONTINUE_SEARCH;
+    inside = true;
+
+    char where[300];
+    describe_address(ep->ExceptionRecord->ExceptionAddress, where, sizeof(where));
+    if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
+        const ULONG_PTR kind = ep->ExceptionRecord->ExceptionInformation[0];
+        log("EXCEPTION %s at %s: %s address 0x%llx", exception_name(code), where,
+            kind == 0 ? "read of" : kind == 1 ? "write to" : "execute at",
+            (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1]);
+    } else {
+        log("EXCEPTION 0x%08lX %s at %s", code, exception_name(code), where);
+    }
+    if (!is_cpp) {
+        const CONTEXT& c = *ep->ContextRecord;
+        log("  rax=%016llx rbx=%016llx rcx=%016llx rdx=%016llx", c.Rax, c.Rbx, c.Rcx, c.Rdx);
+        log("  rsi=%016llx rdi=%016llx r8 =%016llx r9 =%016llx", c.Rsi, c.Rdi, c.R8, c.R9);
+        log("  rsp=%016llx rbp=%016llx", c.Rsp, c.Rbp);
+    }
+    log("  stack:");
+    log_stack(*ep->ContextRecord);
+    // An int3 or access violation outside a debugger is almost always fatal for a game: dump once.
+    if (!is_cpp && InterlockedExchange(&dumped, 1) == 0) write_minidump(ep);
+    inside = false;
+    return EXCEPTION_CONTINUE_SEARCH;  // never change the game's own handling
+}
+
+inline void install_crash_reporting() {
+    static volatile LONG once = 0;
+    if (InterlockedExchange(&once, 1)) return;
+    AddVectoredExceptionHandler(1, vectored_handler);
+
+    // Session header
+    typedef LONG(WINAPI * RtlGetVersionFn)(OSVERSIONINFOW*);
+    OSVERSIONINFOW v{sizeof(v)};
+    if (auto f = (RtlGetVersionFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")) f(&v);
+    MEMORYSTATUSEX m{sizeof(m)};
+    GlobalMemoryStatusEx(&m);
+    SYSTEM_INFO si;
+    GetNativeSystemInfo(&si);
+    auto mod = (BYTE*)GetModuleHandleW(nullptr);
+    auto nt = (IMAGE_NT_HEADERS64*)(mod + ((IMAGE_DOS_HEADER*)mod)->e_lfanew);
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    log("=== Lockhart session ===");
+    log("Windows %lu.%lu build %lu | RAM %llu MB (%llu MB free) | %lu logical CPUs", v.dwMajorVersion,
+        v.dwMinorVersion, v.dwBuildNumber, m.ullTotalPhys >> 20, m.ullAvailPhys >> 20, si.dwNumberOfProcessors);
+    log("Game: %ls (build stamp 0x%08lX%s)", exe, nt->FileHeader.TimeDateStamp,
+        nt->FileHeader.TimeDateStamp == 0x6AF783D4 ? ", matches the analysed 1.0.2.1 build" : ", DIFFERENT from the analysed build");
+}
+
+}  // namespace lh

@@ -22,20 +22,30 @@ Every replacement function starts as a stub. When the game calls one that isn't 
 Lockhart logs it and stops with a message naming it — that's the next thing to implement.
 See [`docs/import-map.md`](docs/import-map.md) for the full list and progress.
 
-| Area | Xbox DLL | Plan |
-|---|---|---|
-| Graphics | `d3d12_xs.dll` | Xbox D3D12 → PC D3D12, shader translation + on-disk cache |
-| Memory | `xmem.dll` | Physical-page API on top of VirtualAlloc, budgeted for 6 GB VRAM |
-| Storage | `XCRDAPI.dll` | Xbox DirectStorage → reads from pre-converted data |
-| Textures | `xg_xs.dll` | Textures converted ahead of time to PC layouts |
-| Ray tracing | `XboxBvhBuilder.dll` | Off on the laptop profile |
-| Upscaling | `amd_fidelityfx_loader_xbox.dll` | PC FidelityFX (FSR) |
-| Audio | `chad.dll`, `xapu.dll`, `AcpHal.dll` | Software audio |
-| Video | `Bink2Scarlett.dll` | Skipped for now |
-| Online | `libHttpClient.GDK.dll` | Offline |
-| Input | `GameInput.dll` | Forwards to PC GameInput ✅ |
+Status (see the import map for every function):
 
-## Build (on the laptop)
+| Area | Xbox DLL | Status |
+|---|---|---|
+| Memory | `xmem.dll` | ✅ 12/12 — physical pages, aliasing, 64 KB / 2 MB pages, game allocator hooks |
+| Online | `libHttpClient.GDK.dll` | ✅ 38/38 — offline mode, requests fail cleanly with "no network" |
+| Input | `GameInput.dll` | ✅ forwards to PC GameInput |
+| Upscaling | `amd_fidelityfx_loader_xbox.dll` | ✅ reports "no upscaler" (documented ffx-api result) |
+| Graphics | `d3d12_xs.dll` | 🟡 entry points done; the device is a probe that logs what the game needs |
+| Storage | `XCRDAPI.dll` | 🟡 factory is a probe |
+| Video | `Bink2Scarlett.dll` | 🟡 soft stubs (no video) |
+| Audio | `AcpHal.dll`, `xapu.dll`, `chad.dll` | ❌ next — required at startup |
+| Textures | `xg_xs.dll` | ❌ needed once textures are created |
+| Ray tracing | `XboxBvhBuilder.dll` | ❌ will be a no-op on the laptop profile |
+
+Plus `lockhart_xgameruntime.dll`: a logging pass-through to the PC Gaming Runtime. The game loads
+`xgameruntime.dll` itself; `xmem.dll` redirects that load here so every GDK call is visible.
+
+**Diagnostics:** every crash or assert is logged with `game+0xRVA` and a stack trace, and the first
+one also writes `lockhart_crash.dmp`. Unimplemented functions and probe methods log their caller.
+
+## Build and run
+
+**Follow [`BUILD-AND-RUN.md`](BUILD-AND-RUN.md)** for the full first-time steps. In short:
 
 Needs **Visual Studio 2022** with "Desktop development with C++" (includes CMake).
 
@@ -51,13 +61,14 @@ Output lands in `build\out\`: `lockhart.exe` plus `shims\*.dll`.
 Work on a **copy** of your dump, not the original.
 
 ```bat
+build\out\lockhart.exe selftest                :: tests Lockhart on this PC, no game needed
 build\out\lockhart.exe install D:\GTA6_Copy     :: copies Lockhart's DLLs in; original Xbox DLLs go to _xbox_originals\
 build\out\lockhart.exe check   D:\GTA6_Copy     :: lists anything Windows or Lockhart can't provide yet
 build\out\lockhart.exe run     D:\GTA6_Copy     :: starts the game; see lockhart.log in the game folder
 ```
 
 `run --continue` makes unimplemented functions return 0 instead of stopping, to see further
-ahead (expect a crash soon after).
+ahead (expect a crash soon after). `run --trace` logs every memory call.
 
 ## Tools
 
@@ -80,7 +91,7 @@ stops generating its stub.
 ## Roadmap
 
 1. **First light** — game process starts with all DLLs found; log shows the first Xbox call. ← *now*
-2. **Memory** (`xmem`) and **storage** (`XCRDAPI`) — get through boot to asset loading.
+2. **Audio** (`AcpHal`/`xapu`/`chad`) and **storage** (`XCRDAPI`) — get through boot to asset loading.
 3. **Data converter** — one-time pass over the game data: Xbox textures → PC format, sized for 6 GB.
 4. **Graphics** (`d3d12_xs`) — device, command lists, shader translation with a persistent cache.
 5. **Audio, input, video** — playable.

@@ -14,13 +14,13 @@ add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECUR
 set(LH_OUT ${CMAKE_BINARY_DIR}/out)
 
 # ---- launcher
-add_executable(lockhart launcher/main.cpp)
+add_executable(lockhart launcher/main.cpp launcher/selftest.cpp)
 set_target_properties(lockhart PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${LH_OUT}
                                           RUNTIME_OUTPUT_DIRECTORY_RELEASE ${LH_OUT}
                                           RUNTIME_OUTPUT_DIRECTORY_DEBUG ${LH_OUT})
 
 # ---- shared code for shims
-add_library(lh_stub_runtime STATIC shims/common/stub_runtime.cpp)
+add_library(lh_stub_runtime STATIC shims/common/stub_runtime.cpp shims/common/probe.cpp)
 target_include_directories(lh_stub_runtime PUBLIC shims/common)
 target_link_libraries(lh_stub_runtime PUBLIC user32)
 
@@ -37,3 +37,7 @@ function(lh_add_shim folder outname)
 endfunction()
 
 add_subdirectory(shims)
+
+# Not an Xbox DLL: a logging pass-through to the PC Gaming Runtime. xmem.dll redirects the
+# game's LoadLibraryExW("xgameruntime.dll") to it (see shims/lh_xgameruntime).
+lh_add_shim(lh_xgameruntime "lockhart_xgameruntime")

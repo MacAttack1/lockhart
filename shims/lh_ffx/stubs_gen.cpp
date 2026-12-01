@@ -3,7 +3,3 @@
 // and stops the game (set LH_CONTINUE=1 to keep going and return 0).
 #include "stub_runtime.h"
 
-LH_STUB(0, "amd_fidelityfx_loader_xbox.dll", "ffxCreateContext")
-LH_STUB(1, "amd_fidelityfx_loader_xbox.dll", "ffxDestroyContext")
-LH_STUB(2, "amd_fidelityfx_loader_xbox.dll", "ffxDispatch")
-LH_STUB(3, "amd_fidelityfx_loader_xbox.dll", "ffxQuery")

@@ -6,9 +6,9 @@ EXPORTS
     XMemFree=lh_XMemFree
     XMemFreeDefault=lh_XMemFreeDefault
     XMemFreePhysicalPages=lh_XMemFreePhysicalPages
-    XMemGetWorkingSetStatistics=lh_stub_6
+    XMemGetWorkingSetStatistics=lh_XMemGetWorkingSetStatistics
     XMemIsToolsMemAvailable=lh_XMemIsToolsMemAvailable
     XMemMapPhysicalPages=lh_XMemMapPhysicalPages
     XMemMapPhysicalPagesScatter=lh_XMemMapPhysicalPagesScatter
-    XMemTransferMemory=lh_stub_10
+    XMemTransferMemory=lh_XMemTransferMemory
     XMemVirtualAlloc=lh_XMemVirtualAlloc

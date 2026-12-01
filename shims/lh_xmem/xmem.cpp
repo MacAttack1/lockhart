@@ -22,6 +22,7 @@
 //   * The game's own VirtualAlloc/VirtualFree imports are redirected here so that freeing or
 //     committing inside a placeholder reservation is handled correctly.
 #include "stub_runtime.h"
+#include "../../common/crashlog.h"
 #include <algorithm>
 #include <map>
 #include <unordered_set>
@@ -109,17 +110,15 @@ Reservation* find_res(const void* p) {
     return (u >= r.base && u < r.base + r.size) ? &r : nullptr;
 }
 
+// Xbox protection values carry extra bits (seen: 0x2004, 0x22004, 0x801). On PC we keep only the
+// basic access level: NOCACHE / WRITECOMBINE would make CPU access very slow, and the GPU gets
+// its data through D3D12 anyway. GPU-only memory arrives as no-access for the CPU; our graphics
+// layer must read it, so it becomes read/write.
 DWORD clean_protect(DWORD p) {
-    p &= 0x7FF;  // keep PAGE_* access + GUARD/NOCACHE/WRITECOMBINE; drop Xbox GPU bits
-    if (!(p & 0xFF)) p |= PAGE_READWRITE;
-    return p;
-}
-
-// GPU-only Xbox views come in as no-access for the CPU; on PC our graphics layer reads them.
-DWORD view_protect(DWORD p) {
     p &= 0xFF;
-    return (p == PAGE_NOACCESS) ? PAGE_READWRITE : p;
+    return (p == 0 || p == PAGE_NOACCESS) ? PAGE_READWRITE : p;
 }
+DWORD view_protect(DWORD p) { return clean_protect(p); }
 
 // Return one slot to placeholder state.
 bool slot_to_placeholder(Reservation& r, size_t i) {
@@ -155,13 +154,18 @@ bool slot_commit(Reservation& r, size_t i, DWORD protect) {
     if (r.slots[i] == Private) return true;
     if (r.slots[i] == View && !slot_to_placeholder(r, i)) return false;
     uint8_t* a = r.base + i * kPage;
-    void* v = pVirtualAlloc2(GetCurrentProcess(), a, kPage, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
-                             view_protect(protect), nullptr, 0);
+    // Documented two-step pattern: replace the placeholder with a private reservation, then commit.
+    void* v = pVirtualAlloc2(GetCurrentProcess(), a, kPage, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER, PAGE_NOACCESS,
+                             nullptr, 0);
     if (v != a) {
-        lh::log("xmem: commit into placeholder failed at %p (error %lu)", a, GetLastError());
+        lh::log("xmem: replacing placeholder failed at %p (error %lu)", a, GetLastError());
         return false;
     }
     r.slots[i] = Private;
+    if (!realVirtualAlloc(a, kPage, MEM_COMMIT, view_protect(protect))) {
+        lh::log("xmem: commit failed at %p (error %lu)", a, GetLastError());
+        return false;
+    }
     return true;
 }
 
@@ -197,9 +201,9 @@ std::unordered_set<void*> g_bigAllocs;
 // =====================================================================================
 // Allocator: the game's hooks, with our default as fallback
 // =====================================================================================
-struct XMemHooks {
-    void*(WINAPI* alloc)(SIZE_T, ULONGLONG);
-    void(WINAPI* free)(void*, ULONGLONG);
+struct XMemHooks {  // XMEM_ALLOCATION_HOOKS: { AllocRoutine, FreeRoutine }
+    void*(WINAPI* alloc_routine)(SIZE_T, ULONGLONG);
+    void(WINAPI* free_routine)(void*, ULONGLONG);
 };
 static XMemHooks* game_hooks() {
     static XMemHooks* h = (XMemHooks*)GetProcAddress(GetModuleHandleW(nullptr), "__XMemAllocationHooks__");
@@ -244,13 +248,13 @@ extern "C" void WINAPI lh_XMemFreeDefault(void* p, ULONGLONG) {
 LH_EXPORT(lh_XMemAlloc, "XMemAlloc")
 extern "C" void* WINAPI lh_XMemAlloc(SIZE_T size, ULONGLONG attributes) {
     XMemHooks* h = game_hooks();
-    return (h && h->alloc) ? h->alloc(size, attributes) : lh_XMemAllocDefault(size, attributes);
+    return (h && h->alloc_routine) ? h->alloc_routine(size, attributes) : lh_XMemAllocDefault(size, attributes);
 }
 
 LH_EXPORT(lh_XMemFree, "XMemFree")
 extern "C" void WINAPI lh_XMemFree(void* p, ULONGLONG attributes) {
     XMemHooks* h = game_hooks();
-    if (h && h->free) h->free(p, attributes);
+    if (h && h->free_routine) h->free_routine(p, attributes);
     else lh_XMemFreeDefault(p, attributes);
 }
 
@@ -286,8 +290,9 @@ extern "C" void* WINAPI lh_XMemVirtualAlloc(void* addr, SIZE_T size, DWORD type,
         MEM_EXTENDED_PARAMETER p{};
         p.Type = MemExtendedParameterAddressRequirements;
         p.Pointer = &req;
+        const bool needAlign = !addr && pageSize > kPage;  // 64 KB is already the default granularity
         auto base = (uint8_t*)pVirtualAlloc2(GetCurrentProcess(), addr, sz, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
-                                            PAGE_NOACCESS, addr ? nullptr : &p, addr ? 0 : 1);
+                                            PAGE_NOACCESS, needAlign ? &p : nullptr, needAlign ? 1 : 0);
         if (!base) {
             lh::log("XMemVirtualAlloc: placeholder reserve of %llu MB failed (error %lu)",
                     (unsigned long long)(sz >> 20), GetLastError());
@@ -407,6 +412,32 @@ extern "C" BOOL WINAPI lh_XMemMapPhysicalPagesScatter(void** vas, ULONG_PTR coun
 LH_EXPORT(lh_XMemIsToolsMemAvailable, "XMemIsToolsMemAvailable")
 extern "C" BOOL WINAPI lh_XMemIsToolsMemAvailable() { return FALSE; }  // retail: no dev-kit tools memory
 
+// XMemGetWorkingSetStatistics(DWORD flags, XMEM_WORKING_SET_STATISTICS* stats) -> BOOL
+// The game zeroes 0x78 bytes before two of its three calls, so that is the structure size.
+// Two call sites sit behind XMemIsToolsMemAvailable() (dev kits only). The third (game+0x247454e,
+// behind a settings flag) reads the first two 64-bit fields and only acts when their difference
+// is over 100 MB; reporting zeros keeps the game on its normal path.
+LH_EXPORT(lh_XMemGetWorkingSetStatistics, "XMemGetWorkingSetStatistics")
+extern "C" BOOL WINAPI lh_XMemGetWorkingSetStatistics(DWORD flags, void* stats) {
+    if (!stats) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    memset(stats, 0, 0x78);
+    static volatile LONG logged = 0;
+    if (InterlockedIncrement(&logged) <= 3) lh::log("XMemGetWorkingSetStatistics(0x%lx) -> zeros", flags);
+    return TRUE;
+}
+
+// XMemTransferMemory is only called right after XMemIsToolsMemAvailable() returned TRUE (moving
+// dev-kit tools memory to the title), which never happens here. Refuse it if it ever is called.
+LH_EXPORT(lh_XMemTransferMemory, "XMemTransferMemory")
+extern "C" BOOL WINAPI lh_XMemTransferMemory(uint64_t a, uint64_t b) {
+    lh::log("XMemTransferMemory(0x%llx, 0x%llx) -> FALSE (no tools memory on PC)", a, b);
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
 // =====================================================================================
 // Hooks on the game's own VirtualAlloc / VirtualFree imports
 // =====================================================================================
@@ -456,8 +487,41 @@ static BOOL WINAPI hook_VirtualFree(LPVOID addr, SIZE_T size, DWORD type) {
     return realVirtualFree(addr, size, type);
 }
 
-// Point the game's imported VirtualAlloc/VirtualFree at our hooks.
+// The game loads the GDK runtime itself (game+0x55e2a52): LoadLibraryExW("xgameruntime.dll", 0, flags).
+// Send that to Lockhart's logging pass-through when it is installed next to the game.
+typedef HMODULE(WINAPI* LoadLibraryExWFn)(LPCWSTR, HANDLE, DWORD);
+static LoadLibraryExWFn realLoadLibraryExW = LoadLibraryExW;
+
+static HMODULE WINAPI hook_LoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags) {
+    if (name) {
+        const wchar_t* base = wcsrchr(name, L'\\');
+        base = base ? base + 1 : name;
+        if (_wcsicmp(base, L"xgameruntime.dll") == 0) {
+            wchar_t proxy[MAX_PATH];
+            GetModuleFileNameW(nullptr, proxy, MAX_PATH);
+            wchar_t* slash = wcsrchr(proxy, L'\\');
+            if (slash) {
+                wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - proxy), L"lockhart_xgameruntime.dll");
+                if (GetFileAttributesW(proxy) != INVALID_FILE_ATTRIBUTES) {
+                    HMODULE h = realLoadLibraryExW(proxy, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+                    lh::log("xgameruntime.dll requested (flags 0x%lx) -> Lockhart pass-through %s", flags,
+                            h ? "loaded" : "FAILED to load, using the real one");
+                    if (h) return h;
+                }
+            }
+        }
+    }
+    return realLoadLibraryExW(name, file, flags);
+}
+
+// Point the game's imported VirtualAlloc / VirtualFree / LoadLibraryExW at our hooks.
 static void patch_game_imports() {
+    struct Hook { const char* name; void* fn; };
+    const Hook hooks[] = {
+        {"VirtualAlloc", (void*)hook_VirtualAlloc},
+        {"VirtualFree", (void*)hook_VirtualFree},
+        {"LoadLibraryExW", (void*)hook_LoadLibraryExW},
+    };
     auto mod = (uint8_t*)GetModuleHandleW(nullptr);
     auto dos = (IMAGE_DOS_HEADER*)mod;
     auto nt = (IMAGE_NT_HEADERS64*)(mod + dos->e_lfanew);
@@ -466,27 +530,31 @@ static void patch_game_imports() {
     int patched = 0;
     for (auto d = (IMAGE_IMPORT_DESCRIPTOR*)(mod + dir.VirtualAddress); d->Name; d++) {
         const char* dll = (const char*)(mod + d->Name);
-        if (_strnicmp(dll, "api-ms-win-core-memory", 22) != 0 && _stricmp(dll, "kernel32.dll") != 0) continue;
+        if (_strnicmp(dll, "api-ms-win-core-", 16) != 0 && _stricmp(dll, "kernel32.dll") != 0) continue;
         auto names = (IMAGE_THUNK_DATA64*)(mod + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
         auto iat = (IMAGE_THUNK_DATA64*)(mod + d->FirstThunk);
         for (; names->u1.AddressOfData; names++, iat++) {
             if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
             const char* fn = (const char*)((IMAGE_IMPORT_BY_NAME*)(mod + names->u1.AddressOfData))->Name;
-            void* hook = !strcmp(fn, "VirtualFree") ? (void*)hook_VirtualFree
-                       : !strcmp(fn, "VirtualAlloc") ? (void*)hook_VirtualAlloc : nullptr;
-            if (!hook) continue;
-            DWORD old;
-            VirtualProtect(&iat->u1.Function, sizeof(void*), PAGE_READWRITE, &old);
-            iat->u1.Function = (ULONGLONG)hook;
-            VirtualProtect(&iat->u1.Function, sizeof(void*), old, &old);
-            patched++;
+            for (const Hook& h : hooks) {
+                if (strcmp(fn, h.name) != 0) continue;
+                DWORD old;
+                if (VirtualProtect(&iat->u1.Function, sizeof(void*), PAGE_READWRITE, &old)) {
+                    iat->u1.Function = (ULONGLONG)h.fn;
+                    VirtualProtect(&iat->u1.Function, sizeof(void*), old, &old);
+                    lh::log("xmem: redirected %s!%s", dll, fn);
+                    patched++;
+                }
+            }
         }
     }
-    lh::log("xmem: redirected %d VirtualAlloc/VirtualFree imports", patched);
+    lh::log("xmem: %d imports redirected", patched);
 }
 
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
+        // xmem.dll is always loaded by the game, so it hosts process-wide crash reporting.
+        lh::install_crash_reporting();
         HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
         pVirtualAlloc2 = (VirtualAlloc2Fn)GetProcAddress(kb, "VirtualAlloc2");
         pMapViewOfFile3 = (MapViewOfFile3Fn)GetProcAddress(kb, "MapViewOfFile3");

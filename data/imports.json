@@ -387,7 +387,7 @@
    "route": "shim",
    "shim_source": "shims/lh_d3d12_xs",
    "area": "Graphics",
-   "plan": "Translate Xbox D3D12 (D3D12.X) to PC D3D12; shader translation + cache"
+   "plan": "Entry points done; the device is a probe that logs the methods the game needs. Next: real device over PC D3D12, shader translation + cache"
   },
   {
    "dll": "ADVAPI32.dll",
@@ -616,7 +616,7 @@
    "route": "shim",
    "shim_source": "shims/lh_chad",
    "area": "Audio",
-   "plan": "Xbox hardware DSP -> software mixer"
+   "plan": "Next: software DSP"
   },
   {
    "dll": "xg_xs.dll",
@@ -656,7 +656,7 @@
    "route": "shim",
    "shim_source": "shims/lh_xcrdapi",
    "area": "Storage",
-   "plan": "Xbox DirectStorage -> PC DirectStorage / plain async file IO over converted data"
+   "plan": "Factory is a probe (staging-size call accepted). Next: queues/files over Win32 async IO and converted data"
   },
   {
    "dll": "amd_fidelityfx_loader_xbox.dll",
@@ -670,7 +670,7 @@
    "route": "shim",
    "shim_source": "shims/lh_ffx",
    "area": "Upscaling",
-   "plan": "Route to PC FidelityFX (FSR) runtime"
+   "plan": "Reports no upscaler (documented ffx-api answer). Next: forward to AMD PC FidelityFX DLL"
   },
   {
    "dll": "libHttpClient.GDK.dll",
@@ -742,7 +742,7 @@
    "route": "shim",
    "shim_source": "shims/lh_xapu",
    "area": "Audio",
-   "plan": "Xbox audio processor queue -> software"
+   "plan": "Required at startup (XApuConnect). Next: software command queue"
   },
   {
    "dll": "AcpHal.dll",
@@ -761,7 +761,7 @@
    "route": "shim",
    "shim_source": "shims/lh_acphal",
    "area": "Audio",
-   "plan": "Audio processor memory/heap -> normal heap"
+   "plan": "Required at startup (failure asserts). Next: emulate audio-processor heap + shape contexts"
   },
   {
    "dll": "Bink2Scarlett.dll",
@@ -794,7 +794,7 @@
    "route": "shim",
    "shim_source": "shims/lh_bink",
    "area": "Video",
-   "plan": "Skip videos for now (report \"finished\")"
+   "plan": "Soft stubs: every call returns 0 (no video), logged once"
   },
   {
    "dll": "api-ms-win-core-datetime-l1-1-1.dll",

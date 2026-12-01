@@ -1,0 +1,90 @@
+#include "probe.h"
+#include "stub_runtime.h"
+#include "../../common/crashlog.h"
+#include <utility>
+
+namespace lh {
+namespace {
+
+constexpr int kSlots = 512;
+
+struct ProbeObject {
+    void** vtbl;
+    uint8_t inline_state[0x200];  // room for inline ref counts / private data the game may touch
+    const char* name;
+    const ProbeRule* rules;
+    int rule_count;
+    volatile LONG rule_logged[32];
+};
+
+uint64_t probe_call(ProbeObject* self, int index, uint64_t a1, uint64_t a2, uint64_t a3, void* caller) {
+    char where[300];
+    describe_address(caller, where, sizeof(where));
+
+    if (index == 1 || index == 2) return 1;  // AddRef / Release
+    if (index == 0) {                        // QueryInterface(riid, ppv)
+        const uint8_t* g = (const uint8_t*)a1;
+        if (g)
+            log("probe %s::QueryInterface({%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}) from %s -> E_NOINTERFACE",
+                self->name, *(const unsigned long*)g, *(const unsigned short*)(g + 4), *(const unsigned short*)(g + 6),
+                g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15], where);
+        if (a2) *(void**)a2 = nullptr;
+        return 0x80004002;  // E_NOINTERFACE
+    }
+    for (int i = 0; i < self->rule_count; i++) {
+        if (self->rules[i].index == index) {
+            if (i < 32 && InterlockedIncrement(&self->rule_logged[i]) == 1)
+                log("probe %s method #%d (%s) args(0x%llx, 0x%llx, 0x%llx) from %s -> 0x%llx (logged once)", self->name,
+                    index, self->rules[i].note, a1, a2, a3, where, self->rules[i].result);
+            return self->rules[i].result;
+        }
+    }
+
+    log("PROBE %s method #%d (vtable offset 0x%x) args(0x%llx, 0x%llx, 0x%llx) called from %s", self->name, index,
+        index * 8, a1, a2, a3, where);
+    CONTEXT ctx;
+    RtlCaptureContext(&ctx);
+    log("  stack:");
+    log_stack(ctx);
+    char buf[8] = {};
+    if (GetEnvironmentVariableA("LH_CONTINUE", buf, sizeof(buf)) && buf[0] == '1') return 0;
+    char msg[640];
+    _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                "The game called method #%d of %s, which Lockhart doesn't implement yet.\n(called from %s)\n\n"
+                "This is the next thing to implement. Details and the call stack are in lockhart.log.",
+                index, self->name, where);
+    MessageBoxA(nullptr, msg, "Lockhart", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+    TerminateProcess(GetCurrentProcess(), 0xC0DE);
+    return 0;
+}
+
+template <int N>
+uint64_t thunk(ProbeObject* self, uint64_t a1, uint64_t a2, uint64_t a3) {
+    return probe_call(self, N, a1, a2, a3, _ReturnAddress());
+}
+
+template <int... I>
+auto make_table(std::integer_sequence<int, I...>) {
+    struct Table { void* slots[sizeof...(I)]; };
+    return Table{{reinterpret_cast<void*>(&thunk<I>)...}};
+}
+
+void** vtable() {
+    static auto table = make_table(std::make_integer_sequence<int, kSlots>{});
+    return table.slots;
+}
+
+}  // namespace
+
+void* make_probe(const char* name, const ProbeRule* rules, int rule_count) {
+    auto p = (ProbeObject*)VirtualAlloc(nullptr, sizeof(ProbeObject), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!p) return nullptr;
+    p->vtbl = vtable();
+    p->name = name;
+    p->rules = rules;
+    p->rule_count = rule_count;
+    log("probe created: %s at %p", name, p);
+    return p;
+}
+
+}  // namespace lh

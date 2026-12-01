@@ -30,16 +30,16 @@ from pelib import PE  # noqa: E402
 
 # Xbox-only DLLs -> shim DLL name, area, plan. Everything else loads from Windows.
 XBOX = {
-    'd3d12_xs.dll':                   ('lh_d3d12_xs',   'Graphics',    'Translate Xbox D3D12 (D3D12.X) to PC D3D12; shader translation + cache'),
+    'd3d12_xs.dll':                   ('lh_d3d12_xs',   'Graphics',    'Entry points done; the device is a probe that logs the methods the game needs. Next: real device over PC D3D12, shader translation + cache'),
     'xmem.dll':                       ('lh_xmem',       'Memory',      'Emulate physical-page allocation on VirtualAlloc; budget for 6 GB VRAM'),
-    'XCRDAPI.dll':                    ('lh_xcrdapi',    'Storage',     'Xbox DirectStorage -> PC DirectStorage / plain async file IO over converted data'),
+    'XCRDAPI.dll':                    ('lh_xcrdapi',    'Storage',     'Factory is a probe (staging-size call accepted). Next: queues/files over Win32 async IO and converted data'),
     'xg_xs.dll':                      ('lh_xg_xs',      'Textures',    'Xbox texture tiling info; textures are pre-converted so mostly linear layouts'),
     'XboxBvhBuilder.dll':             ('lh_xboxbvh',    'Ray tracing', 'Disabled on laptop profile; no-op builds'),
-    'amd_fidelityfx_loader_xbox.dll': ('lh_ffx',        'Upscaling',   'Route to PC FidelityFX (FSR) runtime'),
-    'chad.dll':                       ('lh_chad',       'Audio',       'Xbox hardware DSP -> software mixer'),
-    'xapu.dll':                       ('lh_xapu',       'Audio',       'Xbox audio processor queue -> software'),
-    'AcpHal.dll':                     ('lh_acphal',     'Audio',       'Audio processor memory/heap -> normal heap'),
-    'Bink2Scarlett.dll':              ('lh_bink',       'Video',       'Skip videos for now (report "finished")'),
+    'amd_fidelityfx_loader_xbox.dll': ('lh_ffx',        'Upscaling',   'Reports no upscaler (documented ffx-api answer). Next: forward to AMD PC FidelityFX DLL'),
+    'chad.dll':                       ('lh_chad',       'Audio',       'Next: software DSP'),
+    'xapu.dll':                       ('lh_xapu',       'Audio',       'Required at startup (XApuConnect). Next: software command queue'),
+    'AcpHal.dll':                     ('lh_acphal',     'Audio',       'Required at startup (failure asserts). Next: emulate audio-processor heap + shape contexts'),
+    'Bink2Scarlett.dll':              ('lh_bink',       'Video',       'Soft stubs: every call returns 0 (no video), logged once'),
     'libHttpClient.GDK.dll':          ('lh_httpclient', 'Online',      'Offline: every request fails cleanly'),
     'GameInput.dll':                  ('lh_gameinput',  'Input',       'Forward to the PC GameInput runtime'),
 }
@@ -121,6 +121,12 @@ def main(exe):
             else:
                 stubs.append(f'LH_STUB({i}, "{dll}", "{n}")')
                 defl.append(f'    {n}=lh_stub_{i}')
+        # Extra named exports written by hand (not imported by the game, but other components in
+        # the process may look them up by name in a DLL that has the same file name as ours).
+        imported = {f.get('name') for f in funcs}
+        for name, ident in sorted(impl.items()):
+            if not name.startswith('#') and name not in imported:
+                defl.append(f'    {name}={ident}')
         open(os.path.join(d, 'exports.def'), 'w').write('\n'.join(defl) + '\n')
         open(os.path.join(d, 'stubs_gen.cpp'), 'w').write('\n'.join(stubs) + '\n')
         cmake.append(f'lh_add_shim({shim} "{outname}")')

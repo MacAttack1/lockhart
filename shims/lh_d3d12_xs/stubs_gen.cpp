@@ -3,6 +3,3 @@
 // and stops the game (set LH_CONTINUE=1 to keep going and return 0).
 #include "stub_runtime.h"
 
-LH_STUB(0, "d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX")
-LH_STUB(1, "d3d12_xs.dll", "D3D12SerializeVersionedRootSignature")
-LH_STUB(2, "d3d12_xs.dll", "D3D12XboxCreateDevice")
