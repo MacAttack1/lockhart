@@ -784,12 +784,18 @@ void host_texture_desc(D3D12_RESOURCE_DESC& d) {
     // Usage flags the format cannot have on this GPU (render target / depth / UAV) are dropped:
     // PC fails the whole resource; the console just never uses them that way.
     if (ID3D12Device* dev = g_pcDevice) {
-        const UINT f = (UINT)d.Format;
+        // Typeless formats report almost no support; ask about the typed member that would be used
+        // (the depth format for depth families). Other typeless formats are left alone.
+        UINT f = (UINT)d.Format;
+        if (is_typeless(f)) {
+            const DepthFormat* df = depth_by_typeless(f);
+            f = (df && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) ? df->depth : 0;
+        }
         static uint32_t support[256][2];  // [format] = {Support1, Support1 known}
         if (f && f < 256) {
             if (!support[f][1]) {
                 D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{};
-                fs.Format = d.Format;
+                fs.Format = (DXGI_FORMAT)f;
                 support[f][0] = SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) ? (uint32_t)fs.Support1 : ~0u;
                 support[f][1] = 1;
             }
@@ -798,6 +804,10 @@ void host_texture_desc(D3D12_RESOURCE_DESC& d) {
             if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) && !(s1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET)) drop |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && !(s1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)) drop |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !(s1 & D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL)) drop |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            // A multisampled texture must keep render-target or depth usage on PC.
+            if (d.SampleDesc.Count > 1 &&
+                !((d.Flags & ~drop) & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
+                drop &= ~(UINT)(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
             if (drop) {
                 static volatile LONG n = 0;
                 if (InterlockedIncrement(&n) <= 20) lh::log("  texture format %u: dropping usage flags 0x%x this GPU does not support for it", f, drop);
