@@ -1,0 +1,221 @@
+# Import map
+
+Generated from `game_scarlett_master.exe` (build timestamp 0x6AF783D4) by `tools/gen_import_map.py`.
+
+- **587** imported functions across **68** DLLs
+- **477** load straight from Windows (56 DLLs)
+- **110** are Xbox-only and go through Lockhart shims — **1 implemented**
+
+## Xbox-only DLLs
+
+| Area | Xbox DLL | Source | Done | Plan |
+|---|---|---|---|---|
+| Audio | `AcpHal.dll` | `shims/lh_acphal` | 0/9 | Audio processor memory/heap -> normal heap |
+| Audio | `chad.dll` | `shims/lh_chad` | 0/5 | Xbox hardware DSP -> software mixer |
+| Audio | `xapu.dll` | `shims/lh_xapu` | 0/5 | Xbox audio processor queue -> software |
+| Graphics | `d3d12_xs.dll` | `shims/lh_d3d12_xs` | 0/3 | Translate Xbox D3D12 (D3D12.X) to PC D3D12; shader translation + cache |
+| Input | `GameInput.dll` | `shims/lh_gameinput` | 1/1 | Forward to the PC GameInput runtime |
+| Memory | `xmem.dll` | `shims/lh_xmem` | 0/12 | Emulate physical-page allocation on VirtualAlloc; budget for 6 GB VRAM |
+| Online | `libHttpClient.GDK.dll` | `shims/lh_httpclient` | 0/38 | Offline: every request fails cleanly |
+| Ray tracing | `XboxBvhBuilder.dll` | `shims/lh_xboxbvh` | 0/7 | Disabled on laptop profile; no-op builds |
+| Storage | `XCRDAPI.dll` | `shims/lh_xcrdapi` | 0/1 | Xbox DirectStorage -> PC DirectStorage / plain async file IO over converted data |
+| Textures | `xg_xs.dll` | `shims/lh_xg_xs` | 0/2 | Xbox texture tiling info; textures are pre-converted so mostly linear layouts |
+| Upscaling | `amd_fidelityfx_loader_xbox.dll` | `shims/lh_ffx` | 0/4 | Route to PC FidelityFX (FSR) runtime |
+| Video | `Bink2Scarlett.dll` | `shims/lh_bink` | 0/23 | Skip videos for now (report "finished") |
+
+## Xbox functions
+
+### `AcpHal.dll` (`shims/lh_acphal`)
+- [ ] `AcpHalAllocateShapeContexts`
+- [ ] `AcpHalCreate`
+- [ ] `AcpHalReleaseShapeContexts`
+- [ ] `ApuAlloc`
+- [ ] `ApuCreateHeap`
+- [ ] `ApuFree`
+- [ ] `ApuIsVirtualAddressValid`
+- [ ] `ApuMapApuAddress`
+- [ ] `ApuMapVirtualAddress`
+
+### `chad.dll` (`shims/lh_chad`)
+- [ ] `XDspActivate`
+- [ ] `XDspConnectWithMaximumStreamLimit`
+- [ ] `XDspDeactivate`
+- [ ] `XDspDisconnect`
+- [ ] `XDspSubmitCommand`
+
+### `xapu.dll` (`shims/lh_xapu`)
+- [ ] `XApuConnect`
+- [ ] `XApuDequeueResult`
+- [ ] `XApuDisconnect`
+- [ ] `XApuEnqueueCommand`
+- [ ] `XApuGetResultCount`
+
+### `d3d12_xs.dll` (`shims/lh_d3d12_xs`)
+- [ ] `D3D12ConfigureVirtualMemoryX`
+- [ ] `D3D12SerializeVersionedRootSignature`
+- [ ] `D3D12XboxCreateDevice`
+
+### `GameInput.dll` (`shims/lh_gameinput`)
+- [x] `#1`
+
+### `xmem.dll` (`shims/lh_xmem`)
+- [ ] `XMemAlloc`
+- [ ] `XMemAllocDefault`
+- [ ] `XMemAllocatePhysicalPages`
+- [ ] `XMemFree`
+- [ ] `XMemFreeDefault`
+- [ ] `XMemFreePhysicalPages`
+- [ ] `XMemGetWorkingSetStatistics`
+- [ ] `XMemIsToolsMemAvailable`
+- [ ] `XMemMapPhysicalPages`
+- [ ] `XMemMapPhysicalPagesScatter`
+- [ ] `XMemTransferMemory`
+- [ ] `XMemVirtualAlloc`
+
+### `libHttpClient.GDK.dll` (`shims/lh_httpclient`)
+- [ ] `HCCleanupAsync`
+- [ ] `HCHttpCallCloseHandle`
+- [ ] `HCHttpCallCreate`
+- [ ] `HCHttpCallDuplicateHandle`
+- [ ] `HCHttpCallGetRequestUrl`
+- [ ] `HCHttpCallPerformAsync`
+- [ ] `HCHttpCallRequestGetHeaderAtIndex`
+- [ ] `HCHttpCallRequestGetNumHeaders`
+- [ ] `HCHttpCallRequestGetRequestBodyBytes`
+- [ ] `HCHttpCallRequestGetRetryAllowed`
+- [ ] `HCHttpCallRequestGetRetryCacheId`
+- [ ] `HCHttpCallRequestGetRetryDelay`
+- [ ] `HCHttpCallRequestGetTimeout`
+- [ ] `HCHttpCallRequestGetTimeoutWindow`
+- [ ] `HCHttpCallRequestGetUrl`
+- [ ] `HCHttpCallRequestSetHeader`
+- [ ] `HCHttpCallRequestSetRequestBodyBytes`
+- [ ] `HCHttpCallRequestSetRequestBodyString`
+- [ ] `HCHttpCallRequestSetRetryAllowed`
+- [ ] `HCHttpCallRequestSetRetryCacheId`
+- [ ] `HCHttpCallRequestSetRetryDelay`
+- [ ] `HCHttpCallRequestSetTimeout`
+- [ ] `HCHttpCallRequestSetTimeoutWindow`
+- [ ] `HCHttpCallRequestSetUrl`
+- [ ] `HCHttpCallResponseGetHeader`
+- [ ] `HCHttpCallResponseGetHeaderAtIndex`
+- [ ] `HCHttpCallResponseGetNetworkErrorCode`
+- [ ] `HCHttpCallResponseGetNumHeaders`
+- [ ] `HCHttpCallResponseGetPlatformNetworkErrorMessage`
+- [ ] `HCHttpCallResponseGetResponseBodyBytes`
+- [ ] `HCHttpCallResponseGetResponseBodyBytesSize`
+- [ ] `HCHttpCallResponseGetResponseString`
+- [ ] `HCHttpCallResponseGetStatusCode`
+- [ ] `HCHttpCallSetTracing`
+- [ ] `HCInitialize`
+- [ ] `HCSettingsGetTraceLevel`
+- [ ] `HCTraceImplMessage`
+- [ ] `HCTraceSetEtwEnabled`
+
+### `XboxBvhBuilder.dll` (`shims/lh_xboxbvh`)
+- [ ] `??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z`
+- [ ] `??1XboxBvhBuilder@@QEAA@XZ`
+- [ ] `?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z`
+- [ ] `?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z`
+- [ ] `?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z`
+- [ ] `?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z`
+- [ ] `?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z`
+
+### `XCRDAPI.dll` (`shims/lh_xcrdapi`)
+- [ ] `DStorageGetFactory`
+
+### `xg_xs.dll` (`shims/lh_xg_xs`)
+- [ ] `XGCreateTextureComputer`
+- [ ] `XGSuggestSwizzleMode`
+
+### `amd_fidelityfx_loader_xbox.dll` (`shims/lh_ffx`)
+- [ ] `ffxCreateContext`
+- [ ] `ffxDestroyContext`
+- [ ] `ffxDispatch`
+- [ ] `ffxQuery`
+
+### `Bink2Scarlett.dll` (`shims/lh_bink`)
+- [ ] `BinkClose`
+- [ ] `BinkDoFrame`
+- [ ] `BinkDoFrameAsyncMulti`
+- [ ] `BinkDoFrameAsyncWait`
+- [ ] `BinkFreeGlobals`
+- [ ] `BinkGetFrameBuffersInfo`
+- [ ] `BinkGetKeyFrame`
+- [ ] `BinkGetPlatformInfo`
+- [ ] `BinkGoto`
+- [ ] `BinkNextFrame`
+- [ ] `BinkOpenWithOptions`
+- [ ] `BinkPause`
+- [ ] `BinkRegisterFrameBuffers`
+- [ ] `BinkRequestStopAsyncThreadsMulti`
+- [ ] `BinkSetMemory`
+- [ ] `BinkSetOSFileCallbacks`
+- [ ] `BinkSetSoundSystem`
+- [ ] `BinkSetVolume`
+- [ ] `BinkSetWillLoop`
+- [ ] `BinkShouldSkip`
+- [ ] `BinkStartAsyncThread`
+- [ ] `BinkWait`
+- [ ] `BinkWaitStopAsyncThreadsMulti`
+
+## Loaded from Windows
+
+| DLL | Functions |
+|---|---|
+| `api-ms-win-core-processthreads-l1-1-2.dll` | 1 |
+| `api-ms-win-core-processthreads-l1-1-0.dll` | 12 |
+| `api-ms-win-core-libraryloader-l1-2-0.dll` | 8 |
+| `api-ms-win-core-profile-l1-1-0.dll` | 2 |
+| `MSVCP140.dll` | 113 |
+| `api-ms-win-core-file-l1-1-0.dll` | 22 |
+| `api-ms-win-core-localization-l1-2-3.dll` | 1 |
+| `api-ms-win-core-errorhandling-l1-1-0.dll` | 3 |
+| `api-ms-win-core-handle-l1-1-0.dll` | 1 |
+| `api-ms-win-core-processenvironment-l1-1-0.dll` | 1 |
+| `api-ms-win-core-memory-l1-1-0.dll` | 3 |
+| `api-ms-win-core-localization-l1-2-0.dll` | 3 |
+| `api-ms-win-core-synch-l1-1-0.dll` | 17 |
+| `api-ms-win-core-psm-appnotify-l1-1-0.dll` | 2 |
+| `api-ms-win-core-psm-appnotify-l1-1-1.dll` | 2 |
+| `api-ms-win-core-processthreads-l1-1-1.dll` | 2 |
+| `api-ms-win-core-processtopology-l1-1-0.dll` | 2 |
+| `api-ms-win-core-synch-l1-2-0.dll` | 1 |
+| `api-ms-win-core-sysinfo-l1-1-0.dll` | 6 |
+| `api-ms-win-core-debug-l1-1-0.dll` | 2 |
+| `api-ms-win-core-windowserrorreporting-l1-1-0.dll` | 1 |
+| `ADVAPI32.dll` | 3 |
+| `ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll` | 3 |
+| `ext-ms-win-rtcore-ntuser-window-l1-1-0.dll` | 1 |
+| `ext-ms-win-rtcore-ntuser-message-ansi-l1-1-0.dll` | 2 |
+| `ext-ms-win-rtcore-ntuser-message-l1-1-0.dll` | 1 |
+| `WS2_32.dll` | 25 |
+| `api-ms-win-core-string-l1-1-0.dll` | 2 |
+| `api-ms-win-core-file-l2-1-0.dll` | 1 |
+| `api-ms-win-core-timezone-l1-1-0.dll` | 2 |
+| `api-ms-win-core-sysinfo-l1-2-0.dll` | 1 |
+| `api-ms-win-core-com-l1-1-0.dll` | 7 |
+| `MFPlat.DLL` | 6 |
+| `MFReadWrite.dll` | 1 |
+| `WINHTTP.dll` | 15 |
+| `api-ms-win-core-rtlsupport-l1-1-0.dll` | 3 |
+| `api-ms-win-core-synch-l1-2-1.dll` | 2 |
+| `api-ms-win-core-libraryloader-l1-2-1.dll` | 1 |
+| `api-ms-win-core-string-obsolete-l1-1-0.dll` | 1 |
+| `api-ms-win-core-namedpipe-l1-1-0.dll` | 2 |
+| `api-ms-win-core-datetime-l1-1-1.dll` | 2 |
+| `bcrypt.dll` | 3 |
+| `api-ms-win-core-heap-l2-1-0.dll` | 1 |
+| `api-ms-win-core-interlocked-l1-1-0.dll` | 1 |
+| `VCRUNTIME140.dll` | 23 |
+| `VCRUNTIME140_1.dll` | 1 |
+| `api-ms-win-crt-stdio-l1-1-0.dll` | 29 |
+| `api-ms-win-crt-runtime-l1-1-0.dll` | 25 |
+| `api-ms-win-crt-locale-l1-1-0.dll` | 2 |
+| `api-ms-win-crt-time-l1-1-0.dll` | 9 |
+| `api-ms-win-crt-math-l1-1-0.dll` | 41 |
+| `api-ms-win-crt-convert-l1-1-0.dll` | 12 |
+| `api-ms-win-crt-filesystem-l1-1-0.dll` | 4 |
+| `api-ms-win-crt-string-l1-1-0.dll` | 31 |
+| `api-ms-win-crt-utility-l1-1-0.dll` | 4 |
+| `api-ms-win-crt-heap-l1-1-0.dll` | 5 |
