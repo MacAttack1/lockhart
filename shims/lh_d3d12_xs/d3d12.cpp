@@ -1207,6 +1207,12 @@ void describe_shader(const char* stage, const void* code, uint64_t size, bool ve
             if (off + 8 > size) break;
             memcpy(&cc, copy.data() + off, 4);
             memcpy(&ps, copy.data() + off + 4, 4);
+            if (cc == 0x30494653 /* SFI0 */ && ps >= 8 && off + 16 <= size) {
+                uint64_t f;
+                memcpy(&f, copy.data() + off + 8, 8);
+                lh::log("      shader feature flags 0x%llx%s", (unsigned long long)f,
+                        (f & (3ull << 25)) ? " (indexes the descriptor heap directly)" : "");
+            }
             if (cc != 0x30565350 /* PSV0 */ || off + 8 + ps > size) continue;
             const uint8_t* q = copy.data() + off + 8;
             const uint8_t* end = q + ps;
@@ -1493,6 +1499,61 @@ void describe_root_signature(const void* blob, SIZE_T size) {
     d->Release();
 }
 
+void log_bytes(const char* what, const void* p, size_t n) {
+    char line[3 * 64 + 1];
+    for (size_t o = 0; o < n; o += 64) {
+        size_t k = n - o < 64 ? n - o : 64, w = 0;
+        uint8_t buf[64];
+        if (!safe_read_bytes(buf, (const uint8_t*)p + o, k)) {
+            lh::log("%s +0x%zx: (unreadable)", what, o);
+            return;
+        }
+        for (size_t i = 0; i < k; i++) w += snprintf(line + w, sizeof(line) - w, "%02x", buf[i]);
+        lh::log("%s +0x%03zx: %s", what, o, line);
+    }
+}
+
+// device #57 (Xbox): another pipeline-state creation (riid IID_ID3D12PipelineState), from
+// game+0x142477552 with the desc at cache entry +0x40 (first field set just before the call).
+// Layout not identified yet: log it and hand back a stand-in so start-up continues.
+HRESULT WINAPI Device_CreatePipelineState57(void* self, const void* desc, REFIID, void** out) {
+    if (!out) return E_POINTER;
+    static volatile LONG n = 0;
+    LONG k = InterlockedIncrement(&n);
+    if (k <= 4) {
+        lh::log("device #57 pipeline creation #%ld (layout not identified yet) - stand-in", k);
+        log_bytes("  desc", desc, 0x80);
+    }
+    InterlockedIncrement(&g_psoStandIn);
+    void* obj = lh::make_probe_object("ID3D12PipelineState (Xbox, stand-in)", g_psoVt, sizeof(UnknownData));
+    if (!obj) return E_OUTOFMEMORY;
+    *out = obj;
+    return S_OK;
+}
+
+// device #108: GetResourceAllocationInfo1(visibleMask, count, descs, D3D12_RESOURCE_ALLOCATION_INFO1* perDesc)
+// -> struct (Xbox ABI: result pointer first). game+0x140abfd80 asks with alignment 4 KB first and
+// again with 0 if that is refused (PC answers 64 KB alignment for most resources).
+D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Device_GetResourceAllocationInfo1(D3D12_RESOURCE_ALLOCATION_INFO* ret, void* self, UINT mask,
+                                                                        UINT n, const D3D12_RESOURCE_DESC* descs,
+                                                                        D3D12_RESOURCE_ALLOCATION_INFO1* each) {
+    Device_GetResourceAllocationInfo(ret, self, mask, n, descs);
+    if (each) {
+        UINT64 off = 0;
+        for (UINT i = 0; i < n; i++) {
+            D3D12_RESOURCE_ALLOCATION_INFO one;
+            Device_GetResourceAllocationInfo(&one, self, mask, 1, descs + i);
+            UINT64 a = one.Alignment ? one.Alignment : 1;
+            off = (off + a - 1) / a * a;
+            each[i].Offset = off;
+            each[i].Alignment = one.Alignment;
+            each[i].SizeInBytes = one.SizeInBytes;
+            off += one.SizeInBytes;
+        }
+    }
+    return ret;
+}
+
 // device #67 (Xbox): CreateComputePipelineState(desc, riid, &pso). From game+0x142480050 the
 // desc lives in the game's pipeline cache entry with the root signature written into its first
 // field just before the call - the D3D12_COMPUTE_PIPELINE_STATE_DESC layout {root signature,
@@ -1506,6 +1567,21 @@ HRESULT WINAPI Device_CreateComputePipelineState(void* self, const D3D12_COMPUTE
     D3D12_COMPUTE_PIPELINE_STATE_DESC pc = *x;
     pc.NodeMask = 0;
     pc.CachedPSO = {};
+    pc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;  // Xbox-only bits (0x180, 0x240, ...) are invalid on PC
+    if (verbose) {
+        log_bytes("  desc", x, 0x40);
+        if (x->CS.pShaderBytecode && x->CS.BytecodeLength < 4096) log_bytes("  CS bytes", x->CS.pShaderBytecode, (size_t)x->CS.BytecodeLength);
+    }
+    if (x->CS.BytecodeLength < 32) {
+        // Not a shader container: a small Xbox reference (seen: 28 bytes). Not understood yet.
+        LONG stand = InterlockedIncrement(&g_psoStandIn);
+        if (verbose || (stand & (stand - 1)) == 0)
+            lh::log("  -> compute shader is a %zu-byte Xbox reference, not a container - stand-in #%ld", (size_t)x->CS.BytecodeLength, stand);
+        void* obj = lh::make_probe_object("ID3D12PipelineState (Xbox, stand-in)", g_psoVt, sizeof(UnknownData));
+        if (!obj) return E_OUTOFMEMORY;
+        *out = obj;
+        return S_OK;
+    }
     IUnknown* realRoot = nullptr;
     bool ok = true;
     if (x->pRootSignature && !safe_read_bytes(&realRoot, lh::probe_data((void*)x->pRootSignature), sizeof(realRoot))) ok = false;
@@ -1546,6 +1622,12 @@ HRESULT WINAPI Device_CreateComputePipelineState(void* self, const D3D12_COMPUTE
     return S_OK;
 }
 
+// Flags PC needs but Xbox root signatures leave out: input assembler (any VS with vertex
+// inputs) and direct descriptor-heap indexing (SM 6.6 ResourceDescriptorHeap[] /
+// SamplerDescriptorHeap[], which the console allows without the flags).
+const D3D12_ROOT_SIGNATURE_FLAGS kAddFlags = (D3D12_ROOT_SIGNATURE_FLAGS)(
+    D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+    D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED);
 ID3DBlob* patch_root_signature(const void* blob, SIZE_T size) {
     typedef HRESULT(WINAPI * DeserFn)(const void*, SIZE_T, REFIID, void**);
     typedef HRESULT(WINAPI * SerFn)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
@@ -1561,14 +1643,14 @@ ID3DBlob* patch_root_signature(const void* blob, SIZE_T size) {
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC copy = *v;
         bool changed = false;
         if (copy.Version == D3D_ROOT_SIGNATURE_VERSION_1_0) {
-            changed = !(copy.Desc_1_0.Flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
-            copy.Desc_1_0.Flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+            changed = (copy.Desc_1_0.Flags & kAddFlags) != kAddFlags;
+            copy.Desc_1_0.Flags |= kAddFlags;
         } else if (copy.Version == D3D_ROOT_SIGNATURE_VERSION_1_1) {
-            changed = !(copy.Desc_1_1.Flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
-            copy.Desc_1_1.Flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+            changed = (copy.Desc_1_1.Flags & kAddFlags) != kAddFlags;
+            copy.Desc_1_1.Flags |= kAddFlags;
         } else {
-            changed = !(copy.Desc_1_2.Flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
-            copy.Desc_1_2.Flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+            changed = (copy.Desc_1_2.Flags & kAddFlags) != kAddFlags;
+            copy.Desc_1_2.Flags |= kAddFlags;
         }
         ID3DBlob* err = nullptr;
         if (changed && FAILED(ser(&copy, &out, &err))) out = nullptr;
@@ -1594,8 +1676,13 @@ HRESULT WINAPI Device_CreateRootSignature(void* self, UINT, const void* blob, SI
     HRESULT hr = data<DeviceData>(self)->real->CreateRootSignature(
         0, patched ? patched->GetBufferPointer() : blob, patched ? patched->GetBufferSize() : size,
         __uuidof(ID3D12RootSignature), (void**)&rs);
-    if (FAILED(hr) && patched)
+    if (FAILED(hr) && patched) {
+        lh::log("    root signature with added PC flags refused (0x%08lX) - using the original", (unsigned long)hr);
         hr = data<DeviceData>(self)->real->CreateRootSignature(0, blob, size, __uuidof(ID3D12RootSignature), (void**)&rs);
+    } else if (patched) {
+        static volatile LONG pn = 0;
+        if (InterlockedIncrement(&pn) <= 5) lh::log("    root signature created with PC flags added (input assembler, direct heap indexing)");
+    }
     if (patched) patched->Release();
     static volatile LONG n = 0;
     if (InterlockedIncrement(&n) <= 20 || FAILED(hr)) {
@@ -1712,6 +1799,8 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         vt[61] = (void*)&Device_CreateSamplerX;
         vt[86] = (void*)&Device_CreatePipelineState;
         vt[67] = (void*)&Device_CreateComputePipelineState;
+        vt[57] = (void*)&Device_CreatePipelineState57;
+        vt[108] = (void*)&Device_GetResourceAllocationInfo1;
         g_psoVt = lh::probe_vtable_copy();
         g_psoVt[6] = (void*)&Object_SetName;
         vt[4] = (void*)&Device_SetPrivateData;
