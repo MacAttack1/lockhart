@@ -514,13 +514,78 @@ static HMODULE WINAPI hook_LoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags
     return realLoadLibraryExW(name, file, flags);
 }
 
-// Point the game's imported VirtualAlloc / VirtualFree / LoadLibraryExW at our hooks.
+// ---- file access logging: every path the game tries, with the result -------------------
+// The first 600 accesses are logged; after that only failures, up to 3000 lines in total.
+static volatile LONG g_fileLogs = 0;
+static void file_log(const char* fn, const wchar_t* wpath, const char* apath, bool ok, DWORD err) {
+    LONG n = InterlockedIncrement(&g_fileLogs);
+    if (n > 3000 || (n > 600 && ok)) return;
+    if (wpath) lh::log("file %s(\"%ls\") -> %s%lu", fn, wpath, ok ? "ok" : "FAILED error ", ok ? 0ul : err);
+    else lh::log("file %s(\"%s\") -> %s%lu", fn, apath ? apath : "(null)", ok ? "ok" : "FAILED error ", ok ? 0ul : err);
+}
+
+static HANDLE WINAPI hook_CreateFileW(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp,
+                                      DWORD flags, HANDLE tmpl) {
+    HANDLE h = CreateFileW(name, access, share, sa, disp, flags, tmpl);
+    DWORD err = GetLastError();
+    file_log("CreateFileW", name, nullptr, h != INVALID_HANDLE_VALUE, err);
+    SetLastError(err);
+    return h;
+}
+
+static HANDLE WINAPI hook_FindFirstFileW(LPCWSTR name, LPWIN32_FIND_DATAW data) {
+    HANDLE h = FindFirstFileW(name, data);
+    DWORD err = GetLastError();
+    file_log("FindFirstFileW", name, nullptr, h != INVALID_HANDLE_VALUE, err);
+    SetLastError(err);
+    return h;
+}
+
+static DWORD WINAPI hook_GetFileAttributesW(LPCWSTR name) {
+    DWORD a = GetFileAttributesW(name);
+    DWORD err = GetLastError();
+    file_log("GetFileAttributesW", name, nullptr, a != INVALID_FILE_ATTRIBUTES, err);
+    SetLastError(err);
+    return a;
+}
+
+static DWORD WINAPI hook_GetFileAttributesA(LPCSTR name) {
+    DWORD a = GetFileAttributesA(name);
+    DWORD err = GetLastError();
+    file_log("GetFileAttributesA", nullptr, name, a != INVALID_FILE_ATTRIBUTES, err);
+    SetLastError(err);
+    return a;
+}
+
+static BOOL WINAPI hook_GetFileAttributesExW(LPCWSTR name, GET_FILEEX_INFO_LEVELS level, LPVOID info) {
+    BOOL r = GetFileAttributesExW(name, level, info);
+    DWORD err = GetLastError();
+    file_log("GetFileAttributesExW", name, nullptr, r != FALSE, err);
+    SetLastError(err);
+    return r;
+}
+
+static BOOL WINAPI hook_CreateDirectoryW(LPCWSTR name, LPSECURITY_ATTRIBUTES sa) {
+    BOOL r = CreateDirectoryW(name, sa);
+    DWORD err = GetLastError();
+    file_log("CreateDirectoryW", name, nullptr, r != FALSE || err == ERROR_ALREADY_EXISTS, err);
+    SetLastError(err);
+    return r;
+}
+
+// Point the game's imported memory, library-loading and file functions at our hooks.
 static void patch_game_imports() {
     struct Hook { const char* name; void* fn; };
     const Hook hooks[] = {
         {"VirtualAlloc", (void*)hook_VirtualAlloc},
         {"VirtualFree", (void*)hook_VirtualFree},
         {"LoadLibraryExW", (void*)hook_LoadLibraryExW},
+        {"CreateFileW", (void*)hook_CreateFileW},
+        {"FindFirstFileW", (void*)hook_FindFirstFileW},
+        {"GetFileAttributesW", (void*)hook_GetFileAttributesW},
+        {"GetFileAttributesA", (void*)hook_GetFileAttributesA},
+        {"GetFileAttributesExW", (void*)hook_GetFileAttributesExW},
+        {"CreateDirectoryW", (void*)hook_CreateDirectoryW},
     };
     auto mod = (uint8_t*)GetModuleHandleW(nullptr);
     auto dos = (IMAGE_DOS_HEADER*)mod;

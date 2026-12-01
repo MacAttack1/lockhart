@@ -294,7 +294,27 @@ static int run(const std::wstring& game, const std::wstring& exe, bool cont, boo
             code == 0xC0000135 ? L" (a DLL is missing)" :
             code == 0xC0000139 ? L" (a function is missing from a DLL)" :
             code == 0xC0000005 ? L" (crash: access violation)" : L"");
-    wprintf(L"Log: %s\n", log.c_str());
+    // Show the end of the log right here.
+    HANDLE f = CreateFileW(log.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER sz{};
+        GetFileSizeEx(f, &sz);
+        const LONGLONG want = 6000;
+        LARGE_INTEGER pos{};
+        pos.QuadPart = sz.QuadPart > want ? sz.QuadPart - want : 0;
+        SetFilePointerEx(f, pos, nullptr, FILE_BEGIN);
+        std::string text((size_t)(sz.QuadPart - pos.QuadPart), '\0');
+        DWORD got = 0;
+        ReadFile(f, text.data(), (DWORD)text.size(), &got, nullptr);
+        CloseHandle(f);
+        text.resize(got);
+        size_t start = 0;
+        int lines = 0;
+        for (size_t i = text.size(); i > 0; i--)
+            if (text[i - 1] == '\n' && ++lines > 30) { start = i; break; }
+        wprintf(L"\n---- last lines of lockhart.log ----\n%hs\n", text.c_str() + start);
+    }
+    wprintf(L"Full log: %s\n", log.c_str());
     return 0;
 }
 
