@@ -1,0 +1,157 @@
+// gameprobe.h - diagnostic hooks on a few game functions (game 1.0.2.1 only).
+// install_game_probes() runs once from xmem.dll's DllMain, before any game code. Each probe
+// replaces the first instructions of a game function with a jump to a logging wrapper; the
+// wrapper calls the original through a trampoline (the copied instructions + a jump back) and
+// logs only when the result is a failure. Sites are verified byte-for-byte first and left
+// alone if they differ (another build).
+//
+// Current question: why shader programs come back null (crash at game+0xb5a5f8).
+//   game+0x1d65750  build a program from up to 5 shaders (null when the program's check fails)
+//   game+0x2476e20  check a program: find its root signature (false on failure)
+//   game+0x0fa09f0  make the root signature from a shader container's PRIV part (HRESULT)
+#pragma once
+#include "lhlog.h"
+#include "cpucompat.h"
+#include "crashlog.h"
+#include <cstdint>
+#include <cstring>
+
+namespace lh {
+
+namespace gameprobe_detail {
+
+inline uint8_t* g_image = nullptr;
+inline void* g_buildTramp = nullptr;
+inline void* g_checkTramp = nullptr;
+inline void* g_rootTramp = nullptr;
+
+// One line per shader object: pointer, hash (+0x18), bytecode (+0x8) and its first 4 bytes.
+inline void describe_shader(const char* name, uint64_t s) {
+    if (!s) return;
+    const uint64_t code = read_u64(s + 0x8);
+    uint32_t head = 0;
+    SIZE_T got = 0;
+    if (code) ReadProcessMemory(GetCurrentProcess(), (const void*)code, &head, 4, &got);
+    log("      %s %016llx: hash %016llx, flags %016llx, bytecode %016llx (starts %08x), size %u", name,
+        (unsigned long long)s, (unsigned long long)read_u64(s + 0x18), (unsigned long long)read_u64(s + 0x50),
+        (unsigned long long)code, head, (unsigned)(read_u64(s + 0x20) & 0xffffffff));
+}
+
+typedef void* (*BuildFn)(void*, void*, void*, void*, void*, void*, void*);
+inline void* build_hook(void* a, void* b, void* c, void* d, void* e, void* f, void* g) {
+    static volatile LONG calls = 0, nulls = 0;
+    void* r = ((BuildFn)g_buildTramp)(a, b, c, d, e, f, g);
+    const LONG n = InterlockedIncrement(&calls);
+    if (!r) {
+        const LONG k = InterlockedIncrement(&nulls);
+        if (k <= 12) {
+            char where[300];
+            describe_address(_ReturnAddress(), where, sizeof(where));
+            log("probe: program build #%ld returned null (null #%ld, called from %s)", n, k, where);
+            const char* names[] = {"shader1", "shader2", "shader3", "shader4", "shader5"};
+            void* s[] = {a, b, c, d, e};
+            for (int i = 0; i < 5; i++) describe_shader(names[i], (uint64_t)s[i]);
+            log("      extra args %p %p", f, g);
+        }
+    } else if (n <= 3) {
+        log("probe: program build #%ld -> %p (ok)", n, r);
+    }
+    return r;
+}
+
+typedef unsigned char (*CheckFn)(void*);
+inline unsigned char check_hook(void* program) {
+    static volatile LONG fails = 0;
+    const unsigned char ok = ((CheckFn)g_checkTramp)(program);
+    if (!ok && InterlockedIncrement(&fails) <= 12) {
+        const uint64_t p = (uint64_t)program;
+        log("probe: program check failed for %016llx (root signature at +0x80: %016llx)", (unsigned long long)p,
+            (unsigned long long)read_u64(p + 0x80));
+        dump_memory("program", p, 0x90);
+    }
+    return ok;
+}
+
+typedef HRESULT (*RootFn)(int, const void*, void*);
+inline HRESULT root_hook(int node, const void* blob, void* out) {
+    static volatile LONG calls = 0, fails = 0;
+    const HRESULT hr = ((RootFn)g_rootTramp)(node, blob, out);
+    const LONG n = InterlockedIncrement(&calls);
+    if (FAILED(hr) && InterlockedIncrement(&fails) <= 12) {
+        log("probe: root signature from shader container #%ld failed 0x%08lX (node %d, container %p)", n,
+            (unsigned long)hr, node, blob);
+        dump_memory("container", (uint64_t)blob, 0x40);
+        // List the parts (fourcc, offset, size) and show the start of PRIV.
+        uint32_t hdr[8] = {};
+        SIZE_T got = 0;
+        if (blob && ReadProcessMemory(GetCurrentProcess(), blob, hdr, 32, &got) && got == 32 && hdr[7] < 64) {
+            for (uint32_t i = 0; i < hdr[7]; i++) {
+                uint32_t off = 0, part[2] = {};
+                ReadProcessMemory(GetCurrentProcess(), (const uint8_t*)blob + 32 + 4 * i, &off, 4, &got);
+                ReadProcessMemory(GetCurrentProcess(), (const uint8_t*)blob + off, part, 8, &got);
+                char cc[5] = {(char)part[0], (char)(part[0] >> 8), (char)(part[0] >> 16), (char)(part[0] >> 24), 0};
+                log("      part %u: '%s' at +0x%x, %u bytes", i, cc, off, part[1]);
+                if (part[0] == 0x56495250) dump_memory("PRIV", (uint64_t)blob + off, 0x40);
+            }
+        }
+    } else if (n <= 3) {
+        log("probe: root signature from shader container #%ld -> 0x%08lX", n, (unsigned long)hr);
+    }
+    return hr;
+}
+
+// Hook the function at rva whose first `len` bytes must equal `expect` (whole instructions,
+// position independent). Returns the trampoline (call it to run the original) or null.
+inline void* hook(uint8_t*& sp, uint32_t rva, const uint8_t* expect, size_t len, void* wrapper, const char* name) {
+    uint8_t* site = g_image + rva;
+    if (memcmp(site, expect, len) != 0) {
+        log("gameprobe: %s at game+0x%x does not match this build - not hooked", name, rva);
+        return nullptr;
+    }
+    // Trampoline: the original instructions, then jmp back.
+    uint8_t* tramp = sp;
+    cpucompat::Emitter e{sp};
+    e.bs(site, len);
+    if (!e.jmp(site + len)) return nullptr;
+    // Entry: jmp [rip+0] -> wrapper (the wrapper lives in our DLL, maybe far away).
+    uint8_t* entry = e.p;
+    e.b(0xFF); e.b(0x25); e.u32(0); e.u64((uint64_t)wrapper);
+    sp = (uint8_t*)(((uintptr_t)e.p + 15) & ~(uintptr_t)15);
+    cpucompat_detail::CodeWriter w(site, len);
+    if (!w.ok || !cpucompat::write_jump(site, len, entry)) {
+        log("gameprobe: %s at game+0x%x could not be patched", name, rva);
+        return nullptr;
+    }
+    log("gameprobe: %s hooked at game+0x%x", name, rva);
+    return tramp;
+}
+
+}  // namespace gameprobe_detail
+
+inline void install_game_probes() {
+    using namespace gameprobe_detail;
+    static volatile LONG once = 0;
+    if (InterlockedExchange(&once, 1)) return;
+    g_image = (uint8_t*)GetModuleHandleW(nullptr);
+    auto nt = (IMAGE_NT_HEADERS64*)(g_image + ((IMAGE_DOS_HEADER*)g_image)->e_lfanew);
+    const size_t imageSize = nt->OptionalHeader.SizeOfImage;
+    if (imageSize < 0x2480000) return;
+    uint8_t* stubs = cpucompat_detail::alloc_near(g_image, imageSize, 0x1000);
+    if (!stubs) {
+        log("gameprobe: no memory near the exe for stubs - probes off");
+        return;
+    }
+    uint8_t* sp = stubs;
+    // push r15; push r14; push r13; push r12; push rsi
+    static const uint8_t build[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56};
+    // push r15; push r14; push r12; push rsi; push rdi; push rbx
+    static const uint8_t check[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53};
+    g_buildTramp = hook(sp, 0x1d65750, build, sizeof(build), (void*)&build_hook, "program build");
+    g_checkTramp = hook(sp, 0x2476e20, check, sizeof(check), (void*)&check_hook, "program check");
+    g_rootTramp = hook(sp, 0x0fa09f0, build, sizeof(build), (void*)&root_hook, "root signature from container");
+    DWORD old;
+    VirtualProtect(stubs, 0x1000, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), stubs, 0x1000);
+}
+
+}  // namespace lh

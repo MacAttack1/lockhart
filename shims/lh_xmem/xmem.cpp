@@ -24,6 +24,7 @@
 #include "stub_runtime.h"
 #include "../../common/crashlog.h"
 #include "../../common/cpucompat.h"
+#include "../../common/gameprobe.h"
 #include "../../common/xboxpaths.h"
 #include <cerrno>
 #include <cstdio>
@@ -881,6 +882,8 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
         lh::install_crash_reporting();
         // The exe uses AMD Zen 2-only instructions (CLZERO, INSERTQ, MONITORX/MWAITX).
         lh::install_cpu_compat();
+        // Diagnostic hooks on a few game functions (see gameprobe.h for the current question).
+        lh::install_game_probes();
         HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
         pVirtualAlloc2 = (VirtualAlloc2Fn)GetProcAddress(kb, "VirtualAlloc2");
         pMapViewOfFile3 = (MapViewOfFile3Fn)GetProcAddress(kb, "MapViewOfFile3");

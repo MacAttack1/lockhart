@@ -174,7 +174,18 @@ inline void investigate(const CONTEXT& c) {
             dump_memory("effect[+0xc68] map", read_u64(g + 0xc68), 0x40);
             dump_memory("effect[+0xc78] programs", read_u64(g + 0xc78), 0x80);
             dump_memory("effect[+0xc80] techniques", read_u64(g + 0xc80), 0x40);
+            dump_memory("effect[+0xc70] technique records", read_u64(g + 0xc70), 0x48);
+            for (uint64_t t = 0xc38; t <= 0xc60; t += 8) {
+                char label[40];
+                snprintf(label, sizeof(label), "effect[+0x%llx] stage table", (unsigned long long)t);
+                dump_memory(label, read_u64(g + t), 0x20);
+            }
         }
+        // Built-in programs (clears/blits; built at game+0x19f4f8a..0x19f513d) and their shaders.
+        dump_memory("built-in programs/shaders", game + 0x75d59c0, 0xa0);
+        dump_memory("built-in vertex shaders", game + 0x7bc6588, 0x10);
+        // Main-thread render context (program pointer at +0x12328).
+        if (c.Rdi) dump_memory("context+0x12320", c.Rdi + 0x12320, 0x60);
     }
 }
 
