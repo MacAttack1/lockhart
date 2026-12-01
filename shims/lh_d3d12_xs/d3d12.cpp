@@ -1493,13 +1493,109 @@ void describe_root_signature(const void* blob, SIZE_T size) {
     d->Release();
 }
 
+// device #67 (Xbox): CreateComputePipelineState(desc, riid, &pso). From game+0x142480050 the
+// desc lives in the game's pipeline cache entry with the root signature written into its first
+// field just before the call - the D3D12_COMPUTE_PIPELINE_STATE_DESC layout {root signature,
+// CS bytecode, node mask, cached PSO, flags}. Called from many worker threads at once.
+HRESULT WINAPI Device_CreateComputePipelineState(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* x, REFIID, void** out) {
+    if (!out || !x) return E_POINTER;
+    *out = nullptr;
+    const LONG index = InterlockedIncrement(&g_psoTotal);
+    static volatile LONG cs = 0;
+    const bool verbose = InterlockedIncrement(&cs) <= 6;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pc = *x;
+    pc.NodeMask = 0;
+    pc.CachedPSO = {};
+    IUnknown* realRoot = nullptr;
+    bool ok = true;
+    if (x->pRootSignature && !safe_read_bytes(&realRoot, lh::probe_data((void*)x->pRootSignature), sizeof(realRoot))) ok = false;
+    pc.pRootSignature = (ID3D12RootSignature*)realRoot;
+    bool dxil = false;
+    if (verbose) {
+        lh::log("device #67 CreateComputePipelineState #%ld (root signature %p, CS %p, %zu bytes, flags 0x%x)", index,
+                x->pRootSignature, x->CS.pShaderBytecode, (size_t)x->CS.BytecodeLength, (unsigned)x->Flags);
+        describe_shader("CS", x->CS.pShaderBytecode, x->CS.BytecodeLength, true, &dxil);
+    }
+    HRESULT hr = E_FAIL;
+    ID3D12PipelineState* real = nullptr;
+    ID3D12Device* dev = data<DeviceData>(self)->real;
+    if (ok) {
+        hr = dev->CreateComputePipelineState(&pc, __uuidof(ID3D12PipelineState), (void**)&real);
+        if (FAILED(hr) && x->CS.pShaderBytecode && x->CS.BytecodeLength >= 32) {
+            if (verbose) dump_info_queue(self);
+            if (auto* re = pc_container((const uint8_t*)x->CS.pShaderBytecode, x->CS.BytecodeLength)) {
+                pc.CS.pShaderBytecode = re->data();
+                pc.CS.BytecodeLength = re->size();
+                hr = dev->CreateComputePipelineState(&pc, __uuidof(ID3D12PipelineState), (void**)&real);
+                if (verbose) lh::log("  retry with re-packed shader -> 0x%08lX", (unsigned long)hr);
+            }
+        }
+    }
+    if (SUCCEEDED(hr)) {
+        LONG r = InterlockedIncrement(&g_psoReal);
+        if (verbose || (r & (r - 1)) == 0) lh::log("  -> real PC compute pipeline (%ld real so far)", r);
+        return wrap<UnknownData>("ID3D12PipelineState (Xbox)", g_psoVt, real, out);
+    }
+    if (verbose) dump_info_queue(self);
+    LONG stand = InterlockedIncrement(&g_psoStandIn);
+    if (verbose || (stand & (stand - 1)) == 0)
+        lh::log("  -> compute pipeline refused (0x%08lX) - stand-in #%ld (%ld real so far)", (unsigned long)hr, stand, g_psoReal);
+    void* obj = lh::make_probe_object("ID3D12PipelineState (Xbox, stand-in)", g_psoVt, sizeof(UnknownData));
+    if (!obj) return E_OUTOFMEMORY;
+    *out = obj;
+    return S_OK;
+}
+
+ID3DBlob* patch_root_signature(const void* blob, SIZE_T size) {
+    typedef HRESULT(WINAPI * DeserFn)(const void*, SIZE_T, REFIID, void**);
+    typedef HRESULT(WINAPI * SerFn)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
+    static auto deser = (DeserFn)GetProcAddress(pc_d3d12(), "D3D12CreateVersionedRootSignatureDeserializer");
+    static auto ser = (SerFn)GetProcAddress(pc_d3d12(), "D3D12SerializeVersionedRootSignature");
+    if (!deser || !ser) return nullptr;
+    ID3D12VersionedRootSignatureDeserializer* d = nullptr;
+    if (FAILED(deser(blob, size, __uuidof(ID3D12VersionedRootSignatureDeserializer), (void**)&d))) return nullptr;
+    ID3DBlob* out = nullptr;
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* v = nullptr;
+    if (SUCCEEDED(d->GetUnconvertedRootSignatureDesc(&v)) && v) {
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC copy = *v;
+        bool changed = false;
+        if (copy.Version == D3D_ROOT_SIGNATURE_VERSION_1_0) {
+            changed = !(copy.Desc_1_0.Flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
+            copy.Desc_1_0.Flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        } else if (copy.Version == D3D_ROOT_SIGNATURE_VERSION_1_1) {
+            changed = !(copy.Desc_1_1.Flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
+            copy.Desc_1_1.Flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        } else {
+            changed = !(copy.Desc_1_2.Flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
+            copy.Desc_1_2.Flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        }
+        ID3DBlob* err = nullptr;
+        if (changed && FAILED(ser(&copy, &out, &err))) out = nullptr;
+        if (err) {
+            lh::log("    root signature re-serialize failed: %s", (const char*)err->GetBufferPointer());
+            err->Release();
+        }
+    }
+    d->Release();  // (the desc points into the deserializer; serialization above is done)
+    return out;
+}
+
 // device #16 CreateRootSignature(nodeMask, blob, size, riid, &root). The blob comes from the
 // game's compiled shaders; PC accepts standard serialized root signatures. Logged either way.
 HRESULT WINAPI Device_CreateRootSignature(void* self, UINT, const void* blob, SIZE_T size, REFIID, void** out) {
     if (!out) return E_POINTER;
     *out = nullptr;
     ID3D12RootSignature* rs = nullptr;
-    HRESULT hr = data<DeviceData>(self)->real->CreateRootSignature(0, blob, size, __uuidof(ID3D12RootSignature), (void**)&rs);
+    // Xbox root signatures leave out D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+    // which PC requires whenever a vertex shader reads vertex inputs ("Root Signature doesn't
+    // match Vertex Shader"). Re-serialize with that flag added.
+    ID3DBlob* patched = patch_root_signature(blob, size);
+    HRESULT hr = data<DeviceData>(self)->real->CreateRootSignature(
+        0, patched ? patched->GetBufferPointer() : blob, patched ? patched->GetBufferSize() : size,
+        __uuidof(ID3D12RootSignature), (void**)&rs);
+    if (FAILED(hr) && patched)
+        hr = data<DeviceData>(self)->real->CreateRootSignature(0, blob, size, __uuidof(ID3D12RootSignature), (void**)&rs);
+    if (patched) patched->Release();
     static volatile LONG n = 0;
     if (InterlockedIncrement(&n) <= 20 || FAILED(hr)) {
         const uint8_t* b = (const uint8_t*)blob;
@@ -1614,6 +1710,7 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         vt[25] = (void*)&Device_GetResourceAllocationInfo;
         vt[61] = (void*)&Device_CreateSamplerX;
         vt[86] = (void*)&Device_CreatePipelineState;
+        vt[67] = (void*)&Device_CreateComputePipelineState;
         g_psoVt = lh::probe_vtable_copy();
         g_psoVt[6] = (void*)&Object_SetName;
         vt[4] = (void*)&Device_SetPrivateData;
