@@ -13,6 +13,41 @@
 
 namespace lh {
 
+// Function names for addresses in our own DLLs, from their PDBs (built with /Zi, beside the
+// DLLs). dbghelp is loaded on first use, i.e. only once something went wrong.
+inline bool symbol_name(const void* addr, char* out, size_t n) {
+    struct SymbolInfo {  // SYMBOL_INFO with room for the name
+        ULONG SizeOfStruct, TypeIndex;
+        ULONG64 Reserved[2];
+        ULONG Index, Size;
+        ULONG64 ModBase;
+        ULONG Flags;
+        ULONG64 Value, Address;
+        ULONG Register, Scope, Tag, NameLen, MaxNameLen;
+        CHAR Name[256];
+    };
+    typedef BOOL(WINAPI * InitFn)(HANDLE, PCSTR, BOOL);
+    typedef BOOL(WINAPI * FromAddrFn)(HANDLE, DWORD64, DWORD64*, SymbolInfo*);
+    typedef DWORD(WINAPI * OptsFn)(DWORD);
+    static FromAddrFn from_addr = [] () -> FromAddrFn {
+        HMODULE dbg = LoadLibraryW(L"dbghelp.dll");
+        if (!dbg) return nullptr;
+        auto opts = (OptsFn)GetProcAddress(dbg, "SymSetOptions");
+        auto init = (InitFn)GetProcAddress(dbg, "SymInitialize");
+        if (opts) opts(0x2 /* UNDNAME */ | 0x4 /* DEFERRED_LOADS */);
+        if (!init || !init(GetCurrentProcess(), nullptr, TRUE)) return nullptr;
+        return (FromAddrFn)GetProcAddress(dbg, "SymFromAddr");
+    }();
+    if (!from_addr) return false;
+    SymbolInfo si{};
+    si.SizeOfStruct = 88;  // sizeof(SYMBOL_INFO) without the name tail
+    si.MaxNameLen = sizeof(si.Name);
+    DWORD64 disp = 0;
+    if (!from_addr(GetCurrentProcess(), (DWORD64)addr, &disp, &si)) return false;
+    _snprintf_s(out, n, _TRUNCATE, "%s+0x%llx", si.Name, (unsigned long long)disp);
+    return true;
+}
+
 inline void describe_address(const void* addr, char* out, size_t n) {
     HMODULE mod = nullptr;
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -23,6 +58,21 @@ inline void describe_address(const void* addr, char* out, size_t n) {
         name = name ? name + 1 : path;
         if (mod == GetModuleHandleW(nullptr)) name = "game";
         _snprintf_s(out, n, _TRUNCATE, "%s+0x%llx", name, (unsigned long long)((const char*)addr - (const char*)mod));
+        // Our own DLLs: add the function name.
+        char fn[300];
+        // (ours: in the same folder as the DLL this code is in - the shims folder)
+        char self_path[MAX_PATH] = "";
+        HMODULE self = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCWSTR)&symbol_name, &self))
+            GetModuleFileNameA(self, self_path, MAX_PATH);
+        const char* self_slash = strrchr(self_path, '\\');
+        size_t dir_len = self_slash ? (size_t)(self_slash - self_path) : 0;
+        bool ours = dir_len && _strnicmp(path, self_path, dir_len) == 0;
+        if (mod != GetModuleHandleW(nullptr) && ours && symbol_name(addr, fn, sizeof(fn))) {
+            size_t len = strlen(out);
+            _snprintf_s(out + len, n - len, _TRUNCATE, " (%s)", fn);
+        }
     } else {
         _snprintf_s(out, n, _TRUNCATE, "0x%p", addr);
     }

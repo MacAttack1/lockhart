@@ -13,6 +13,13 @@ add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECUR
 
 set(LH_OUT ${CMAKE_BINARY_DIR}/out)
 
+# Debug information in every configuration (PDB beside each DLL): lockhart.log names the
+# Lockhart function a crash is in instead of a bare d3d12_xs.dll+0x... offset.
+if(MSVC)
+  add_compile_options(/Zi)
+  add_link_options(/DEBUG /OPT:REF /OPT:ICF)
+endif()
+
 # ---- launcher
 add_executable(lockhart launcher/main.cpp launcher/selftest.cpp)
 set_target_properties(lockhart PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${LH_OUT}

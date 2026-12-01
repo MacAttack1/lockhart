@@ -124,8 +124,22 @@ void** g_listVt;
 void** g_sigVt;
 
 // Every wrapped Xbox object keeps its real PC object as the first field of its data.
-IUnknown* real_of(void* wrapped) { return wrapped ? *(IUnknown**)lh::probe_data(wrapped) : nullptr; }
-ID3D12Fence* fence_of(void* wrapped) { return wrapped ? data<FenceData>(wrapped)->real : nullptr; }
+// Anything that is not one of our objects gives nullptr (the game passes stray values where
+// an object may be; see res_real).
+void note_not_ours(void* p) {
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 8) lh::log("  (object argument %p is not a Lockhart object - treated as none)", p);
+}
+IUnknown* real_of(void* wrapped) {
+    if (!wrapped) return nullptr;
+    if (!lh::is_probe(wrapped)) { note_not_ours(wrapped); return nullptr; }
+    return *(IUnknown**)lh::probe_data(wrapped);
+}
+ID3D12Fence* fence_of(void* wrapped) {
+    if (!wrapped) return nullptr;
+    if (!lh::is_probe(wrapped)) { note_not_ours(wrapped); return nullptr; }
+    return data<FenceData>(wrapped)->real;
+}
 
 // ---- ID3D12Object slot 6 SetName, shared by all wrappers
 HRESULT WINAPI Object_SetName(void* self, const wchar_t* name) {
@@ -142,11 +156,48 @@ HRESULT WINAPI Fence_Signal(void* self, UINT64 value) { return fence_of(self)->S
 
 // ---- command queue: PC slots 14 Signal, 15 Wait, 16 GetTimestampFrequency
 HRESULT WINAPI Queue_Signal(void* self, void* fence, UINT64 value) {
-    return data<QueueData>(self)->real->Signal(fence_of(fence), value);
+    ID3D12Fence* f = fence_of(fence);
+    return f ? data<QueueData>(self)->real->Signal(f, value) : E_INVALIDARG;
 }
 HRESULT WINAPI Queue_Wait(void* self, void* fence, UINT64 value) {
-    return data<QueueData>(self)->real->Wait(fence_of(fence), value);
+    ID3D12Fence* f = fence_of(fence);
+    return f ? data<QueueData>(self)->real->Wait(f, value) : E_INVALIDARG;
 }
+// Console-only queue methods (VIctory queue.rs, newer layout).
+void WINAPI Queue_Marker(void*) {}
+HRESULT WINAPI Queue_ClockCalibration(void* self, UINT64* gpu, UINT64* cpu) {
+    if (!gpu || !cpu) return E_INVALIDARG;
+    return data<QueueData>(self)->real->GetClockCalibration(gpu, cpu);
+}
+HRESULT WINAPI Queue_SuspendX(void*, UINT) { return S_OK; }
+HRESULT WINAPI Queue_ResumeX(void*) { return S_OK; }
+void WINAPI Queue_GetDesc(void* self, D3D12_COMMAND_QUEUE_DESC* out) {
+    if (out) *out = data<QueueData>(self)->real->GetDesc();
+}
+// #31 CopyPageMappingsBatchX(count, batches, pool, poolPages, flags): tiled-resource page
+// mappings. shortcut: accepted, not applied yet (no tiled resources on the PC side).
+HRESULT WINAPI Queue_CopyPageMappings(void*, UINT count, const void*, uint64_t, UINT, UINT) {
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 4) lh::log("queue #31 CopyPageMappingsBatchX(%u batches) - not applied yet", count);
+    return S_OK;
+}
+// #32 PresentX(planes, plane parameters, parameters): the frame is finished.
+// shortcut: nothing is shown yet (no draws are executed); counted.
+volatile LONG64 g_presents = 0;
+HRESULT WINAPI Queue_PresentX(void*, UINT planes, const void*, const void*) {
+    LONG64 k = InterlockedIncrement64(&g_presents);
+    if (k == 1 || k == 60 || k == 600 || k % 3600 == 0) lh::log("queue #32 PresentX #%lld (%u planes) - not shown yet", (long long)k, planes);
+    return S_OK;
+}
+// #34 Signal2X(fence, value, bottom-of-pipe sync, top-of-pipe sync)
+HRESULT WINAPI Queue_Signal2X(void* self, void* fence, UINT64 value, const void*, const void*) { return Queue_Signal(self, fence, value); }
+void WINAPI Queue_ExecuteCommandLists(void* self, UINT count, void* const* lists);
+// #35 ExecuteCommandLists2X(count, lists, token, flags)
+void WINAPI Queue_ExecuteCommandLists2X(void* self, UINT count, void* const* lists, uint64_t, UINT) {
+    Queue_ExecuteCommandLists(self, count, lists);
+}
+// #37 WaitX(fence, value, top-of-pipe sync)
+HRESULT WINAPI Queue_WaitX(void* self, void* fence, UINT64 value, const void*) { return Queue_Wait(self, fence, value); }
 volatile LONG64 g_queueTsFreq = 0;
 HRESULT WINAPI Queue_GetTimestampFrequency(void* self, UINT64* freq) {
     HRESULT hr = data<QueueData>(self)->real->GetTimestampFrequency(freq);
@@ -2043,11 +2094,23 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
     static void* instance = [] {
         g_queueVt = lh::probe_vtable_copy();
         g_queueVt[6] = (void*)&Object_SetName;
-        g_queueVt[14] = (void*)&Queue_Signal;
-        g_queueVt[15] = (void*)&Queue_Wait;
-        g_queueVt[16] = (void*)&Queue_GetTimestampFrequency;
-        g_queueVt[18] = (void*)&Queue_GetTimestampFrequency;  // game+0x142484180: (&freq) -> HRESULT, used as ticks/second
+        // The console's newer queue layout (VIctory queue.rs: every slot from 14 on is two later
+        // than on PC; 14/15 are InsertGpuMarker/InsertTimingMarker). Lockhart had Signal/Wait
+        // at 14/15 before - wrong for this game.
         g_queueVt[10] = (void*)&Queue_ExecuteCommandLists;
+        for (int i = 11; i <= 15; i++) g_queueVt[i] = (void*)&Queue_Marker;  // SetMarker, Begin/EndEvent, GPU/timing markers
+        g_queueVt[16] = (void*)&Queue_Signal;     // 0x80
+        g_queueVt[17] = (void*)&Queue_Wait;       // 0x88
+        g_queueVt[18] = (void*)&Queue_GetTimestampFrequency;  // 0x90 (game+0x142484180)
+        g_queueVt[19] = (void*)&Queue_ClockCalibration;       // 0x98
+        g_queueVt[23] = (void*)&Queue_SuspendX;   // 0xb8
+        g_queueVt[24] = (void*)&Queue_ResumeX;    // 0xc0
+        g_queueVt[28] = (void*)&Queue_GetDesc;    // 0xe0
+        g_queueVt[31] = (void*)&Queue_CopyPageMappings;  // 0xf8
+        g_queueVt[32] = (void*)&Queue_PresentX;   // 0x100
+        g_queueVt[34] = (void*)&Queue_Signal2X;   // 0x110
+        g_queueVt[35] = (void*)&Queue_ExecuteCommandLists2X;  // 0x118
+        g_queueVt[37] = (void*)&Queue_WaitX;      // 0x128
         g_allocVt = lh::probe_vtable_copy();
         g_allocVt[6] = (void*)&Object_SetName;
         g_allocVt[8] = (void*)&Allocator_Reset;
