@@ -98,11 +98,20 @@ struct QueueData {
 struct FenceData {
     ID3D12Fence* real;
 };
+struct UnknownData {  // allocators, command signatures: just hold the real object
+    IUnknown* real;
+};
+struct ListData {
+    ID3D12GraphicsCommandList* real;
+};
 
 template <class T> T* data(void* self) { return (T*)lh::probe_data(self); }
 
 void** g_queueVt;
 void** g_fenceVt;
+void** g_allocVt;
+void** g_listVt;
+void** g_sigVt;
 
 // Every wrapped Xbox object keeps its real PC object as the first field of its data.
 IUnknown* real_of(void* wrapped) { return wrapped ? *(IUnknown**)lh::probe_data(wrapped) : nullptr; }
@@ -201,6 +210,123 @@ HRESULT WINAPI Device_CreateCommandQueue(void* self, const D3D12_COMMAND_QUEUE_D
     return S_OK;
 }
 
+// Xbox slot 48: creates further command queues, asking for IID_ID3D12CommandQueue with a 16-byte
+// desc {type, priority?, hardware queue index, 0}. The game (game+0x2478813 onwards) creates a
+// series of COMPUTE queues with index 1, 2, 3, ... PC GPUs schedule queues themselves, so each
+// becomes an ordinary PC queue of the requested type.
+HRESULT WINAPI Device_CreateCommandQueueX(void* self, const uint32_t* desc, REFIID riid, void** out) {
+    if (!out || !desc) return E_POINTER;
+    lh::log("device #48 create queue (Xbox): type %u, field1 %u, hardware index %u, field3 %u", desc[0], desc[1],
+            desc[2], desc[3]);
+    D3D12_COMMAND_QUEUE_DESC pc{};
+    pc.Type = (D3D12_COMMAND_LIST_TYPE)desc[0];
+    pc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+    return Device_CreateCommandQueue(self, &pc, riid, out);
+}
+
+// Generic wrapper for objects whose methods aren't needed yet.
+template <class Data>
+HRESULT wrap(const char* name, void** vt, IUnknown* real, void** out) {
+    void* obj = lh::make_probe_object(name, vt, sizeof(Data));
+    if (!obj) {
+        real->Release();
+        return E_OUTOFMEMORY;
+    }
+    *(IUnknown**)lh::probe_data(obj) = real;
+    *out = obj;
+    return S_OK;
+}
+
+// device #9 CreateCommandAllocator(type, riid, &allocator) - same as PC (game+0x2478b2d)
+HRESULT WINAPI Device_CreateCommandAllocator(void* self, D3D12_COMMAND_LIST_TYPE type, REFIID, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    ID3D12CommandAllocator* a = nullptr;
+    HRESULT hr = data<DeviceData>(self)->real->CreateCommandAllocator(type, __uuidof(ID3D12CommandAllocator), (void**)&a);
+    lh::log("device #9 CreateCommandAllocator(type %d) -> 0x%08lX", (int)type, (unsigned long)hr);
+    return FAILED(hr) ? hr : wrap<UnknownData>("ID3D12CommandAllocator (Xbox)", g_allocVt, a, out);
+}
+
+// device #73 create command list (Xbox form): (desc*, allocator, initial PSO, riid, &list)
+// desc is 16 bytes; the game passes {0, 2, 1, 0} with a DIRECT (0) allocator (game+0x2478b71),
+// so desc[0] is taken as the list type.
+HRESULT WINAPI Device_CreateCommandListX(void* self, const uint32_t* desc, void* allocator, void* pso, REFIID,
+                                         void** out) {
+    if (!out || !desc) return E_POINTER;
+    *out = nullptr;
+    lh::log("device #73 create command list: desc %u %u %u %u, allocator %p, pso %p", desc[0], desc[1], desc[2], desc[3],
+            allocator, pso);
+    if (pso) lh::log("  (initial pipeline state ignored for now)");
+    auto alloc = (ID3D12CommandAllocator*)real_of(allocator);
+    ID3D12GraphicsCommandList* list = nullptr;
+    HRESULT hr = data<DeviceData>(self)->real->CreateCommandList(0, (D3D12_COMMAND_LIST_TYPE)desc[0], alloc, nullptr,
+                                                                 __uuidof(ID3D12GraphicsCommandList), (void**)&list);
+    if (FAILED(hr)) {
+        lh::log("  PC CreateCommandList failed 0x%08lX", (unsigned long)hr);
+        return hr;
+    }
+    return wrap<ListData>("ID3D12GraphicsCommandList (Xbox)", g_listVt, list, out);
+}
+
+// command list #9 Close, #10 Reset(allocator, pso) - same as PC
+HRESULT WINAPI List_Close(void* self) { return data<ListData>(self)->real->Close(); }
+HRESULT WINAPI List_Reset(void* self, void* allocator, void* pso) {
+    if (pso) lh::log("command list Reset with a pipeline state (ignored for now)");
+    return data<ListData>(self)->real->Reset((ID3D12CommandAllocator*)real_of(allocator), nullptr);
+}
+// command list #131/#132: Xbox-only, called with what look like raw AMD register writes
+// (e.g. 0xC3C0 = 0x80020000 with a mask). PC drivers own the GPU registers: accepted and ignored.
+void WINAPI List_XboxRegister131(void*, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 8) lh::log("command list #131(0x%llx, 0x%llx, 0x%llx, 0x%llx) ignored", a, b, c, d);
+}
+void WINAPI List_XboxRegister132(void*, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 8) lh::log("command list #132(0x%llx, 0x%llx, 0x%llx, 0x%llx) ignored", a, b, c, d);
+}
+
+// queue #10 ExecuteCommandLists(count, lists) - unwrap to the real PC lists
+void WINAPI Queue_ExecuteCommandLists(void* self, UINT count, void* const* lists) {
+    ID3D12CommandList* real[64];
+    UINT n = count < 64 ? count : 64;
+    for (UINT i = 0; i < n; i++) real[i] = (ID3D12CommandList*)real_of(lists[i]);
+    data<QueueData>(self)->real->ExecuteCommandLists(n, real);
+}
+
+// device #79: Xbox-only, called once as (2, 0, 0, 0) after frame-timing setup (game+0x2478de4);
+// a failure aborts startup. Nothing to configure on PC.
+HRESULT WINAPI Device_Xbox79(void*, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    lh::log("device #79(0x%llx, 0x%llx, 0x%llx, 0x%llx) -> S_OK (Xbox-only setting, nothing to do on PC)", a, b, c, d);
+    return S_OK;
+}
+
+// device #15 GetDescriptorHandleIncrementSize(type) - PC values. The game asks for types 0-4;
+// PC has four heap types, so type 4 reuses the CBV/SRV/UAV size.
+UINT WINAPI Device_GetDescriptorHandleIncrementSize(void* self, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    D3D12_DESCRIPTOR_HEAP_TYPE t = (unsigned)type < 4 ? type : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    UINT size = data<DeviceData>(self)->real->GetDescriptorHandleIncrementSize(t);
+    lh::log("device #15 GetDescriptorHandleIncrementSize(%d) -> %u", (int)type, size);
+    return size;
+}
+
+// device #41 CreateCommandSignature(desc, rootSignature, riid, &signature) - same as PC
+HRESULT WINAPI Device_CreateCommandSignature(void* self, const D3D12_COMMAND_SIGNATURE_DESC* desc, void* root, REFIID,
+                                             void** out) {
+    if (!out || !desc) return E_POINTER;
+    *out = nullptr;
+    ID3D12CommandSignature* sig = nullptr;
+    HRESULT hr = data<DeviceData>(self)->real->CreateCommandSignature(desc, (ID3D12RootSignature*)real_of(root),
+                                                                      __uuidof(ID3D12CommandSignature), (void**)&sig);
+    lh::log("device #41 CreateCommandSignature(stride %u, %u arguments, first type %d) -> 0x%08lX", desc->ByteStride,
+            desc->NumArgumentDescs, desc->NumArgumentDescs ? (int)desc->pArgumentDescs[0].Type : -1, (unsigned long)hr);
+    if (FAILED(hr)) {
+        // Xbox-only argument types have no PC equivalent yet: hand back a stand-in so startup continues.
+        *out = lh::make_probe("ID3D12CommandSignature (Xbox, stand-in)");
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
+    return wrap<UnknownData>("ID3D12CommandSignature (Xbox)", g_sigVt, sig, out);
+}
+
 ID3D12Device* create_pc_device() {
     typedef HRESULT(WINAPI * CreateFn)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
     auto create = pc_d3d12() ? (CreateFn)GetProcAddress(pc_d3d12(), "D3D12CreateDevice") : nullptr;
@@ -231,6 +357,17 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         g_queueVt[14] = (void*)&Queue_Signal;
         g_queueVt[15] = (void*)&Queue_Wait;
         g_queueVt[16] = (void*)&Queue_GetTimestampFrequency;
+        g_queueVt[10] = (void*)&Queue_ExecuteCommandLists;
+        g_allocVt = lh::probe_vtable_copy();
+        g_allocVt[6] = (void*)&Object_SetName;
+        g_sigVt = lh::probe_vtable_copy();
+        g_sigVt[6] = (void*)&Object_SetName;
+        g_listVt = lh::probe_vtable_copy();
+        g_listVt[6] = (void*)&Object_SetName;
+        g_listVt[9] = (void*)&List_Close;
+        g_listVt[10] = (void*)&List_Reset;
+        g_listVt[131] = (void*)&List_XboxRegister131;
+        g_listVt[132] = (void*)&List_XboxRegister132;
         g_fenceVt = lh::probe_vtable_copy();
         g_fenceVt[6] = (void*)&Object_SetName;
         g_fenceVt[8] = (void*)&Fence_GetCompletedValue;
@@ -241,6 +378,12 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         vt[8] = (void*)&Device_CreateCommandQueue;
         vt[26] = (void*)&Device_GetCustomHeapProperties;
         vt[36] = (void*)&Device_CreateFence;
+        vt[48] = (void*)&Device_CreateCommandQueueX;
+        vt[9] = (void*)&Device_CreateCommandAllocator;
+        vt[15] = (void*)&Device_GetDescriptorHandleIncrementSize;
+        vt[41] = (void*)&Device_CreateCommandSignature;
+        vt[73] = (void*)&Device_CreateCommandListX;
+        vt[79] = (void*)&Device_Xbox79;
         void* obj = lh::make_probe_object("ID3D12Device (Xbox)", vt, sizeof(DeviceData));
         if (obj) data<DeviceData>(obj)->real = create_pc_device();
         return obj;
