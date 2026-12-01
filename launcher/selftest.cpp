@@ -165,18 +165,18 @@ void test_xmem(HMODULE x) {
 
     // 2 MB clusters: a 2 MB-page reservation takes one PFN per 2 MB.
     auto big = (uint8_t*)VAlloc(nullptr, MB4, 0x20002000, 0x21, PAGE_READWRITE);
-    auto small = (uint8_t*)VAlloc(nullptr, MB4, 0x20402000, 0x21, PAGE_READWRITE);
+    auto small64k = (uint8_t*)VAlloc(nullptr, MB4, 0x20402000, 0x21, PAGE_READWRITE);
     count = 64;
-    if (big && small && PAlloc(0x380, &count, pages)) {
+    if (big && small64k && PAlloc(0x380, &count, pages)) {
         result(((uintptr_t)big & 0x1FFFFF) == 0, "2 MB-page reservation is 2 MB aligned");
         ULONG_PTR firsts[2] = {pages[0], pages[32]};
         result(Map(big, 2, firsts) == big, "map two 2 MB clusters");
-        result(Map(small, 64, pages) == small, "map the same pages as 64 KB pages");
+        result(Map(small64k, 64, pages) == small64k, "map the same pages as 64 KB pages");
         safe_write((volatile uint64_t*)(big + (3 << 20) + 0x40), 0xC1C1ull);
-        result(safe_read((volatile uint64_t*)(small + (3 << 20) + 0x40), &v) && v == 0xC1C1ull,
+        result(safe_read((volatile uint64_t*)(small64k + (3 << 20) + 0x40), &v) && v == 0xC1C1ull,
                "2 MB cluster layout matches 64 KB page order");
         VirtualFree(big, 0, MEM_RELEASE);
-        VirtualFree(small, 0, MEM_RELEASE);
+        VirtualFree(small64k, 0, MEM_RELEASE);
         PFree(count, pages);
     } else {
         result(false, "2 MB cluster setup");
@@ -215,10 +215,10 @@ void test_xmem(HMODULE x) {
     // General allocator (no game hooks in this process -> default allocator).
     void* a = Alloc(100, 0);
     void* b = Alloc(1 << 20, 0);
-    result(a && b && ((uintptr_t)a & 15) == 0, "XMemAlloc small and large");
+    result(a && b && ((uintptr_t)a & 15) == 0, "XMemAlloc small64k and large");
     Free(a, 0);
     Free(b, 0);
-    result(true, "XMemFree small and large");
+    result(true, "XMemFree small64k and large");
 }
 
 void test_http(HMODULE h) {
