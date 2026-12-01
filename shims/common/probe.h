@@ -9,8 +9,9 @@
 // #1 AddRef / #2 Release return 1 silently. Rules can make further methods return a fixed
 // value (logged once) so the game can get past methods whose effect doesn't matter yet.
 //
-// The object reserves 0x200 zeroed bytes after the vtable pointer: Xbox graphics objects
-// (IGraphicsUnknown) keep their reference count inline and the game updates it directly.
+// The object reserves 0xC00 zeroed bytes after the vtable pointer: Xbox graphics objects
+// (IGraphicsUnknown) keep their reference count inline and the game updates it directly, and
+// the game's inlined command-list code keeps state there.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -32,5 +33,7 @@ constexpr int kProbeSlots = 512;
 void** probe_vtable_copy();
 void* make_probe_object(const char* interface_name, void** vtable, std::size_t extra_bytes);
 void* probe_data(void* object);
+// True if `p` is one of our objects (any pointer may be asked, even an invalid one).
+bool is_probe(const void* p);
 
 }  // namespace lh

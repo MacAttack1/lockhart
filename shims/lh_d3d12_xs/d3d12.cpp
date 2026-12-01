@@ -346,6 +346,85 @@ HRESULT WINAPI Device_ScheduleFrameEventX(void*, uint64_t type, uint64_t offsetU
     return S_OK;
 }
 
+// device #80 WaitFrameEventX(kind, timeoutMs, list, flags, &token) and #81
+// GetFrameStatisticsX(token, kinds, &count, out): the console's frame clock (VIctory
+// crates/victory-gpu/src/frame.rs wait/statistics). Ticks are absolute (start + whole
+// intervals) so lateness never accumulates; a wait for a tick that already passed ends at once
+// on that tick; a wait longer than the time-out sleeps the time-out and returns S_FALSE. The
+// origin event (kind 0) hands out the frame token (frames counted), also on a time-out when
+// flags & 2. Interval: 60 Hz (LH_FRAME_US overrides), not the console's 30 Hz request - the PC
+// paces at present time.
+LONG64 g_frameLast[8];
+volatile LONG64 g_frameToken = 0;
+SRWLOCK g_frameLock = SRWLOCK_INIT;
+
+uint64_t frame_interval_ns() {
+    static uint64_t ns = [] {
+        char v[32];
+        DWORD n = GetEnvironmentVariableA("LH_FRAME_US", v, sizeof(v));
+        uint64_t us = n && n < sizeof(v) ? strtoull(v, nullptr, 10) : 0;
+        return (us ? us : 16667) * 1000ull;
+    }();
+    return ns;
+}
+uint64_t now_ns() {
+    static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
+    static LARGE_INTEGER start = [] { LARGE_INTEGER x; QueryPerformanceCounter(&x); return x; }();
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (uint64_t)((double)(t.QuadPart - start.QuadPart) * 1e9 / (double)f.QuadPart);
+}
+void precise_sleep_ns(uint64_t ns) {
+    if (!ns) return;
+    thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    if (timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)(ns / 100);
+        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer, INFINITE);
+            return;
+        }
+    }
+    Sleep((DWORD)(ns / 1000000));
+}
+
+HRESULT WINAPI Device_WaitFrameEventX(void*, UINT kind, UINT timeoutMs, void*, UINT flags, uint64_t* token) {
+    const uint64_t interval = frame_interval_ns(), now = now_ns(), limit = (uint64_t)timeoutMs * 1000000ull;
+    LONG64& last = g_frameLast[kind < 8 ? kind : 7];
+    uint64_t tick = now / interval + 1;
+    AcquireSRWLockShared(&g_frameLock);
+    const uint64_t prev = (uint64_t)last;
+    ReleaseSRWLockShared(&g_frameLock);
+    if (tick < prev + 1) tick = prev + 1;
+    uint64_t at = tick * interval, wait = at > now ? at - now : 0;
+    if (limit >= wait && tick > prev + 1) {  // the event happened since the last wait ended
+        tick--;
+        wait = 0;
+    }
+    HRESULT hr;
+    if (wait > limit) {
+        precise_sleep_ns(limit);
+        hr = S_FALSE;
+    } else {
+        precise_sleep_ns(wait);
+        AcquireSRWLockExclusive(&g_frameLock);
+        if ((LONG64)tick > last) last = (LONG64)tick;
+        ReleaseSRWLockExclusive(&g_frameLock);
+        hr = S_OK;
+    }
+    if (kind == 0 && (hr == S_OK || (flags & 2))) {
+        LONG64 frame = InterlockedIncrement64(&g_frameToken);
+        if (token) *token = (uint64_t)frame;
+        if (frame == 1 || frame == 60 || frame == 600 || frame % 3600 == 0)
+            lh::log("device #80 WaitFrameEventX: frame %lld begun", (long long)frame);
+    }
+    return hr;
+}
+HRESULT WINAPI Device_GetFrameStatisticsX(void*, uint64_t, UINT, UINT* count, void*) {
+    if (count) *count = 0;
+    return S_OK;
+}
+
 // device #74: called right after the game maps physical pages into its GPU view
 // (game+0x1e6c2bb) as (address, page count, &handle) - the Xbox page-pool registration used for
 // tiled/sparse resources. On PC that memory is already ours through xmem's mapping; hand out a
@@ -828,7 +907,17 @@ bool dest_ok(uint64_t game, D3D12_CPU_DESCRIPTOR_HANDLE& real, const char* what)
     }
     return true;
 }
-ID3D12Resource* res_real(void* w) { return w ? res_of(w)->real : nullptr; }
+// The PC resource behind a wrapped one; nullptr for anything that is not one of our objects
+// (the game passes stack garbage as a UAV's counter resource).
+ID3D12Resource* res_real(void* w) {
+    if (!w) return nullptr;
+    if (!lh::is_probe(w)) {
+        static volatile LONG n = 0;
+        if (InterlockedIncrement(&n) <= 8) lh::log("  (resource argument %p is not a Lockhart object - treated as none)", w);
+        return nullptr;
+    }
+    return res_of(w)->real;
+}
 void log_view(const char* what, void* res, const void* desc, size_t descSize, uint64_t dest) {
     static volatile LONG n = 0;
     if (InterlockedIncrement(&n) > 40) return;
@@ -2026,6 +2115,8 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         vt[74] = (void*)&Device_RegisterPagePoolX;
         vt[39] = (void*)&Device_CreateQueryHeap;
         vt[79] = (void*)&Device_ScheduleFrameEventX;
+        vt[80] = (void*)&Device_WaitFrameEventX;
+        vt[81] = (void*)&Device_GetFrameStatisticsX;
         void* obj = lh::make_probe_object("ID3D12Device (Xbox)", vt, sizeof(DeviceData));
         if (obj) g_pcDevice = data<DeviceData>(obj)->real = create_pc_device();
         return obj;
