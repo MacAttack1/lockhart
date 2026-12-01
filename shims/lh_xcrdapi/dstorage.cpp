@@ -148,7 +148,17 @@ HRESULT process(const Request& r) {
     const uint32_t format = (uint32_t)(r.options & 0xFF);
     const bool fromMemory = (r.options & kSourceMemory) != 0;
     InterlockedIncrement64(&g_requests);
-    if (InterlockedIncrement(&g_requestLogs) <= 12)
+    // Diagnostic (gameprobe.h): log every request made while the game reads a shader's bytes.
+    static DWORD lazyTls = [] {
+        char v[16] = {};
+        return GetEnvironmentVariableA("LH_PROBE_TLS", v, sizeof(v)) ? (DWORD)strtoul(v, nullptr, 10) : TLS_OUT_OF_INDEXES;
+    }();
+    const bool lazy = lazyTls != TLS_OUT_OF_INDEXES && TlsGetValue(lazyTls);
+    static volatile LONG lazyLogs = 0;
+    if (lazy && InterlockedIncrement(&lazyLogs) <= 40)
+        lh::log("dstorage request during a shader read: options 0x%llx %s offset 0x%llx size %u -> %p size %u", r.options,
+                fromMemory ? "memory" : "file", r.offset, r.srcSize, r.dest, r.destSize);
+    else if (InterlockedIncrement(&g_requestLogs) <= 12)
         lh::log("dstorage request: options 0x%llx %s offset 0x%llx size %u -> %p size %u", r.options,
                 fromMemory ? "memory" : "file", r.offset, r.srcSize, r.dest, r.destSize);
     if (!r.dest || !r.source) return E_INVALIDARG;

@@ -33,6 +33,10 @@ inline void* g_openTramp = nullptr;
 inline void* g_loadTramp = nullptr;
 inline void* g_readTramp = nullptr;
 inline thread_local int t_inLoad = 0;
+inline void* g_blobTramp = nullptr;
+// TLS slot that is non-zero while the game reads a shader's bytes lazily (game+0x86f8e0); other
+// DLLs (DirectStorage) find the slot number in the LH_PROBE_TLS environment variable.
+inline DWORD g_lazyTls = TLS_OUT_OF_INDEXES;
 
 // One line per shader object: pointer, hash (+0x18), bytecode (+0x8) and its first 4 bytes.
 inline void describe_shader(const char* name, uint64_t s) {
@@ -188,6 +192,33 @@ inline int read_hook(void* stream, void* dest, int size) {
     return ((ReadFn)g_readTramp)(stream, dest, size);
 }
 
+// game+0x86f8e0: get a shader's bytecode (rcx out {ptr,size}, rdx shader, r8 out ptr, r9b variant).
+// When the shader has no bytes yet, the game reads them through the file device the effect came
+// from: device [+0x38], handle [+0x30], position [+0x40].
+typedef void* (*BlobFn)(void*, void*, void*, unsigned char);
+inline void* blob_hook(void* out, void* shader, void* out2, unsigned char variant) {
+    const uint64_t s = (uint64_t)shader;
+    const bool lazy = s && !read_u64(s + 8 + 8 * (variant ? 1 : 0));
+    if (lazy && g_lazyTls != TLS_OUT_OF_INDEXES) TlsSetValue(g_lazyTls, (void*)1);
+    void* r = ((BlobFn)g_blobTramp)(out, shader, out2, variant);
+    if (lazy && g_lazyTls != TLS_OUT_OF_INDEXES) TlsSetValue(g_lazyTls, nullptr);
+    static volatile LONG n = 0;
+    if (lazy && InterlockedIncrement(&n) <= 8) {
+        const uint64_t dev = read_u64(s + 0x38), vt = read_u64(dev), game = (uint64_t)g_image;
+        const uint64_t got = read_u64((uint64_t)out);
+        uint8_t b[8] = {};
+        SIZE_T rd = 0;
+        if (got) ReadProcessMemory(GetCurrentProcess(), (const void*)got, b, 8, &rd);
+        log("probe: shader %016llx read lazily: device %016llx (vtable game+0x%llx), handle %016llx, position 0x%llx, "
+            "size %u -> %016llx: %02x%02x%02x%02x %02x%02x%02x%02x",
+            (unsigned long long)s, (unsigned long long)dev, (unsigned long long)(vt > game ? vt - game : vt),
+            (unsigned long long)read_u64(s + 0x30), (unsigned long long)read_u64(s + 0x40),
+            (unsigned)(read_u64(s + 0x20) & 0xffffffff), (unsigned long long)got, b[0], b[1], b[2], b[3], b[4], b[5],
+            b[6], b[7]);
+    }
+    return r;
+}
+
 // Hook the function at rva whose first `len` bytes must equal `expect` (whole instructions,
 // position independent). Returns the trampoline (call it to run the original) or null.
 inline void* hook(uint8_t*& sp, uint32_t rva, const uint8_t* expect, size_t len, void* wrapper, const char* name) {
@@ -243,6 +274,15 @@ inline void install_game_probes() {
     static const uint8_t load[] = {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54};
     g_openTramp = hook(sp, 0x247b530, open, sizeof(open), (void*)&open_hook, "effect open");
     g_loadTramp = hook(sp, 0x247b6c0, load, sizeof(load), (void*)&load_hook, "effect load");
+    g_lazyTls = TlsAlloc();
+    if (g_lazyTls != TLS_OUT_OF_INDEXES) {
+        char num[16];
+        snprintf(num, sizeof(num), "%lu", (unsigned long)g_lazyTls);
+        SetEnvironmentVariableA("LH_PROBE_TLS", num);
+    }
+    // push r15; push r14; push rsi; push rdi; push rbp
+    static const uint8_t blob[] = {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55};
+    g_blobTramp = hook(sp, 0x086f8e0, blob, sizeof(blob), (void*)&blob_hook, "shader bytes");
     // push rsi; push rdi; push rbp; push rbx; sub rsp, 0x28
     static const uint8_t rd[] = {0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28};
     g_readTramp = hook(sp, 0x51d2260, rd, sizeof(rd), (void*)&read_hook, "stream read");
