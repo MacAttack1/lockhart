@@ -14,9 +14,11 @@
 #include "stub_runtime.h"
 #include "probe.h"
 #include "../../common/xboxpaths.h"
+#include "vsh.h"
 #include <d3d12.h>
 #include <dxgi1_2.h>
 #include <map>
+#include <string>
 #include <vector>
 #include <cstdio>
 #include <cstring>
@@ -1390,6 +1392,24 @@ std::vector<uint8_t>* pc_container(const uint8_t* src, size_t size) {
     return out;  // kept alive for the process (pipelines are few and small)
 }
 
+#include "translated_host.h"
+
+// The subobjects of a PC-layout pipeline stream: (type, payload offset). False if the layout
+// is not one the PC knows.
+struct StreamSub { uint32_t type; size_t payload; };
+bool walk_stream(const uint8_t* s, size_t n, std::vector<StreamSub>* subs) {
+    for (size_t off = 0; off + 4 <= n;) {
+        uint32_t type;
+        memcpy(&type, s + off, 4);
+        if (type >= sizeof(kSub) / sizeof(kSub[0]) || !kSub[type].size) return false;
+        size_t payload = off + kSub[type].align;
+        if (payload + kSub[type].size > n) return false;
+        subs->push_back({type, payload});
+        off = (payload + kSub[type].size + 7) & ~(size_t)7;
+    }
+    return true;
+}
+
 ID3D12Device2* device2(void* self) {
     static ID3D12Device2* d2 = nullptr;
     if (!d2) data<DeviceData>(self)->real->QueryInterface(__uuidof(ID3D12Device2), (void**)&d2);
@@ -1397,6 +1417,80 @@ ID3D12Device2* device2(void* self) {
 }
 void** g_psoVt;
 volatile LONG g_psoTotal = 0, g_psoReal = 0, g_psoStandIn = 0;
+
+// First choice for every pipeline: VIctory's offline translation of each shader stage (see
+// vsh.h, translated_host.h). The title's stream keeps its state; the shaders become the
+// translated DXIL and the root signature the host one built from them.
+// S_OK: *out is the pipeline. Anything else: not translatable here (caller falls back).
+HRESULT create_translated_graphics(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, bool verbose, void** out) {
+    std::vector<uint8_t> s(desc->SizeInBytes);
+    memcpy(s.data(), desc->pPipelineStateSubobjectStream, desc->SizeInBytes);
+    std::vector<StreamSub> subs;
+    if (!walk_stream(s.data(), s.size(), &subs) || !device2(self)) return E_INVALIDARG;
+    void* titleRoot = nullptr;
+    size_t rootAt = SIZE_MAX;
+    std::vector<TranslatedStage> stages;
+    std::vector<size_t> codeAt;
+    for (const StreamSub& sub : subs) {
+        if (sub.type == 0) {
+            memcpy(&titleRoot, s.data() + sub.payload, 8);
+            rootAt = sub.payload;
+            continue;
+        }
+        if (!((sub.type >= 1 && sub.type <= 6) || sub.type == 24 || sub.type == 25)) continue;
+        D3D12_SHADER_BYTECODE bc;
+        memcpy(&bc, s.data() + sub.payload, sizeof(bc));
+        if (!bc.pShaderBytecode || !bc.BytecodeLength) continue;
+        D3D12_SHADER_VISIBILITY vis = sub.type == 1 ? D3D12_SHADER_VISIBILITY_VERTEX
+                                    : sub.type == 2 ? D3D12_SHADER_VISIBILITY_PIXEL
+                                    : sub.type == 25 ? D3D12_SHADER_VISIBILITY_MESH : D3D12_SHADER_VISIBILITY_ALL;
+        if (vis == D3D12_SHADER_VISIBILITY_ALL) {
+            if (verbose) lh::log("  translated: %s stage is not translated (only VS, PS, MS)", kSubName[sub.type]);
+            return E_NOTIMPL;
+        }
+        const lh::vsh::HostShader* t = find_translation(bc.pShaderBytecode, (size_t)bc.BytecodeLength, false);
+        if (!t) {
+            if (verbose) lh::log("  translated: no translation for the %s", kSubName[sub.type]);
+            return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+        }
+        if (t->hasRayQueries) return E_NOTIMPL;
+        stages.push_back({t, vis});
+        codeAt.push_back(sub.payload);
+    }
+    if (stages.empty() || rootAt == SIZE_MAX) return E_INVALIDARG;
+    auto* tp = new TranslatedPipeline;
+    tp->titleRoot = titleRoot;
+    ID3D12RootSignature* root = host_root_signature(data<DeviceData>(self)->real, stages.data(), stages.size(), false, &tp->stages);
+    if (!root) {
+        delete tp;
+        return E_FAIL;
+    }
+    tp->hostRoot = root;
+    memcpy(s.data() + rootAt, &root, 8);
+    for (size_t i = 0; i < stages.size(); i++) {
+        D3D12_SHADER_BYTECODE bc{stages[i].shader->dxil.data(), stages[i].shader->dxil.size()};
+        memcpy(s.data() + codeAt[i], &bc, sizeof(bc));
+    }
+    // Xbox-only pipeline flags are invalid on PC.
+    for (const StreamSub& sub : subs)
+        if (sub.type == 20) memset(s.data() + sub.payload, 0, 4);
+    ID3D12PipelineState* real = nullptr;
+    D3D12_PIPELINE_STATE_STREAM_DESC pd{s.size(), s.data()};
+    HRESULT hr = device2(self)->CreatePipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&real);
+    if (FAILED(hr)) {
+        static volatile LONG refused = 0;
+        LONG k = InterlockedIncrement(&refused);
+        if (verbose || k <= 8 || (k & (k - 1)) == 0) {
+            lh::log("  translated pipeline refused by the driver (0x%08lX, %ld so far)", (unsigned long)hr, k);
+            dump_info_queue(self);
+        }
+        delete tp;
+        return hr;
+    }
+    hr = wrap<UnknownData>("ID3D12PipelineState (Xbox, translated)", g_psoVt, real, out);
+    if (SUCCEEDED(hr)) remember_pipeline(*out, tp);
+    return hr;
+}
 
 HRESULT WINAPI Device_CreatePipelineState(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID, void** out) {
     if (!out || !desc) return E_POINTER;
@@ -1441,6 +1535,16 @@ HRESULT WINAPI Device_CreatePipelineState(void* self, const D3D12_PIPELINE_STATE
         }
         if (verbose) lh::log("    +0x%03zx %s", off, kSubName[type]);
         off = (payload + kSub[type].size + 7) & ~(size_t)7;
+    }
+    if (parsed && anyShader) {
+        HRESULT th = create_translated_graphics(self, desc, verbose, out);
+        if (SUCCEEDED(th)) {
+            LONG r = InterlockedIncrement(&g_psoReal);
+            static volatile LONG tx = 0;
+            LONG t = InterlockedIncrement(&tx);
+            if (verbose || (t & (t - 1)) == 0) lh::log("  -> translated pipeline #%ld (%ld real so far)", t, r);
+            return S_OK;
+        }
     }
     HRESULT hr = E_FAIL;
     ID3D12PipelineState* real = nullptr;
@@ -1629,6 +1733,37 @@ HRESULT WINAPI Device_CreateComputePipelineState(void* self, const D3D12_COMPUTE
     HRESULT hr = E_FAIL;
     ID3D12PipelineState* real = nullptr;
     ID3D12Device* dev = data<DeviceData>(self)->real;
+    // First choice: VIctory's offline translation (translated_host.h).
+    if (const lh::vsh::HostShader* t = find_translation(x->CS.pShaderBytecode, (size_t)x->CS.BytecodeLength, false);
+        t && !t->hasRayQueries) {
+        TranslatedStage st{t, D3D12_SHADER_VISIBILITY_ALL};
+        auto* tp = new TranslatedPipeline;
+        tp->compute = true;
+        tp->titleRoot = (void*)x->pRootSignature;
+        if (ID3D12RootSignature* root = host_root_signature(dev, &st, 1, true, &tp->stages)) {
+            tp->hostRoot = root;
+            D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+            d.pRootSignature = root;
+            d.CS = {t->dxil.data(), t->dxil.size()};
+            hr = dev->CreateComputePipelineState(&d, __uuidof(ID3D12PipelineState), (void**)&real);
+            if (SUCCEEDED(hr) && SUCCEEDED(wrap<UnknownData>("ID3D12PipelineState (Xbox, translated)", g_psoVt, real, out))) {
+                remember_pipeline(*out, tp);
+                LONG r = InterlockedIncrement(&g_psoReal);
+                static volatile LONG tx = 0;
+                LONG k = InterlockedIncrement(&tx);
+                if (verbose || (k & (k - 1)) == 0) lh::log("  -> translated compute pipeline #%ld (%ld real so far)", k, r);
+                return S_OK;
+            }
+            static volatile LONG refused = 0;
+            LONG k = InterlockedIncrement(&refused);
+            if (verbose || k <= 8 || (k & (k - 1)) == 0) {
+                lh::log("  translated compute pipeline refused by the driver (0x%08lX, %ld so far)", (unsigned long)hr, k);
+                dump_info_queue(self);
+            }
+        }
+        delete tp;
+        hr = E_FAIL;
+    }
     if (ok) {
         hr = dev->CreateComputePipelineState(&pc, __uuidof(ID3D12PipelineState), (void**)&real);
         if (FAILED(hr) && x->CS.pShaderBytecode && x->CS.BytecodeLength >= 32) {

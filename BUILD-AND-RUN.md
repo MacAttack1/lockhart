@@ -108,3 +108,16 @@ Send that log too (rename the first one first, e.g. `lockhart-run1.log`, because
 - `EXCEPTION … BREAKPOINT … game+0x2215f…` — the game ran out of memory (its own out-of-memory
   assert). Close other programs and check the page file setting.
 - `xgameruntime: InitializeApiImpl… FAILED` — the PC Gaming Runtime refused the game; send the log.
+
+## Translated shaders (VIctory as an offline converter)
+
+The game ships only AMD RDNA2 shader code, so Lockhart uses shaders translated ahead of time by
+VIctory's translator (the `lockhart-export` branch of MacAttack1/VIctory-NVIDIA):
+
+1. Download `victory.exe` from that branch's **Build victory.exe** GitHub Actions run (artifact
+   `victory-exe`). No Rust install needed.
+2. Run it once on the laptop that will play (the card decides the form of some programs):
+   `victory.exe lockhart-export "<your dump folder>" --out "<your dump folder>\_lockhart\translated"`
+   It writes one `<digest>.vsh` per shader plus `manifest.txt`. Re-run after updating victory.exe.
+3. Lockhart loads them at pipeline creation (`LH_SHADERS=<folder>` overrides the location).
+   `lockhart.log` says how many pipelines were created from translations.
