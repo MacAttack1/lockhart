@@ -774,8 +774,52 @@ void host_texture_desc(D3D12_RESOURCE_DESC& d) {
     if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return;
     // Xbox swizzle modes (0x100 | mode) and the 64 KB swizzles PC drivers rarely support.
     if (d.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN) d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    if (d.SampleDesc.Count == 0) d.SampleDesc.Count = 1, d.SampleDesc.Quality = 0;
+    // PC refuses more mips than the size allows (console descs sometimes over-ask).
+    UINT64 big = d.Width > d.Height ? d.Width : d.Height;
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && d.DepthOrArraySize > big) big = d.DepthOrArraySize;
+    UINT maxMips = 1;
+    while (big > 1) big >>= 1, maxMips++;
+    if (d.MipLevels > maxMips) d.MipLevels = (decltype(d.MipLevels))maxMips;
+    // Usage flags the format cannot have on this GPU (render target / depth / UAV) are dropped:
+    // PC fails the whole resource; the console just never uses them that way.
+    if (ID3D12Device* dev = g_pcDevice) {
+        const UINT f = (UINT)d.Format;
+        static uint32_t support[256][2];  // [format] = {Support1, Support1 known}
+        if (f && f < 256) {
+            if (!support[f][1]) {
+                D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{};
+                fs.Format = d.Format;
+                support[f][0] = SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) ? (uint32_t)fs.Support1 : ~0u;
+                support[f][1] = 1;
+            }
+            const uint32_t s1 = support[f][0];
+            UINT drop = 0;
+            if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) && !(s1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET)) drop |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && !(s1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)) drop |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !(s1 & D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL)) drop |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            if (drop) {
+                static volatile LONG n = 0;
+                if (InterlockedIncrement(&n) <= 20) lh::log("  texture format %u: dropping usage flags 0x%x this GPU does not support for it", f, drop);
+                d.Flags = (D3D12_RESOURCE_FLAGS)(d.Flags & ~drop);
+            }
+        }
+    }
     if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !(d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
         if (const DepthFormat* df = depth_by_depth((UINT)d.Format)) d.Format = (DXGI_FORMAT)df->typeless;
+}
+void log_last_debug_messages(int count) {
+    ID3D12InfoQueue* q = nullptr;
+    if (!g_pcDevice || FAILED(g_pcDevice->QueryInterface(__uuidof(ID3D12InfoQueue), (void**)&q))) return;
+    UINT64 n = q->GetNumStoredMessages();
+    for (UINT64 i = n > (UINT64)count ? n - count : 0; i < n; i++) {
+        SIZE_T len = 0;
+        q->GetMessage(i, nullptr, &len);
+        std::vector<uint8_t> buf(len);
+        auto m = (D3D12_MESSAGE*)buf.data();
+        if (SUCCEEDED(q->GetMessage(i, m, &len))) lh::log("    d3d12 debug: %s", m->pDescription);
+    }
+    q->Release();
 }
 void note_format_fix(const char* kind, UINT view, UINT own, UINT used) {
     static SRWLOCK lock = SRWLOCK_INIT;
@@ -1335,6 +1379,30 @@ D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Device_GetResourceAllocationInfo(D3D12_RE
     if (info.SizeInBytes == UINT64_MAX) {  // e.g. an Xbox alignment PC can't honour: let PC choose
         for (auto& d : pc) d.Alignment = 0;
         info = dev->GetResourceAllocationInfo(0, n, pc.data());
+    }
+    if (info.SizeInBytes == UINT64_MAX) {
+        // PC rejects this description. The game asserts on a size >= 4 GB (game+0x344196), so
+        // log what was refused and why, and answer with a generous estimate instead.
+        static volatile LONG bad = 0;
+        if (InterlockedIncrement(&bad) <= 20) {
+            for (UINT i = 0; i < n && i < 4; i++)
+                lh::log("device #25: PC refuses desc %u: dim %d, %llux%ux%u, mips %u, format %d, samples %u, layout %d, flags 0x%x (PC flags 0x%x), align 0x%llx",
+                        i, (int)descs[i].Dimension, descs[i].Width, descs[i].Height, (unsigned)descs[i].DepthOrArraySize,
+                        (unsigned)descs[i].MipLevels, (int)descs[i].Format, descs[i].SampleDesc.Count, (int)descs[i].Layout,
+                        (unsigned)descs[i].Flags, (unsigned)pc[i].Flags, descs[i].Alignment);
+            log_last_debug_messages(3);
+        }
+        UINT64 total = 0;
+        for (UINT i = 0; i < n; i++) {
+            const D3D12_RESOURCE_DESC& d = pc[i];
+            UINT64 bytes = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                               ? d.Width
+                               : d.Width * (UINT64)(d.Height ? d.Height : 1) * (d.DepthOrArraySize ? d.DepthOrArraySize : 1) * 16 *
+                                     (d.SampleDesc.Count ? d.SampleDesc.Count : 1) * 4 / 3;  // 16 B/pixel, full mip chain
+            total += (bytes + 65535) / 65536 * 65536;
+        }
+        info.SizeInBytes = total ? total : 65536;
+        info.Alignment = 65536;
     }
     // Textures: the game fills its texture memory through XG's CopyIntoSubresource, which Lockhart
     // lays out as PC copyable footprints (linear rows, 256-byte pitch). Make sure the memory the
