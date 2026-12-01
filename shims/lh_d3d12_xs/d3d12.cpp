@@ -174,6 +174,9 @@ struct QueueData {
 };
 struct FenceData {
     ID3D12Fence* real;
+    alignas(8) volatile UINT64 mirror;  // #12: the console hands out the value's address
+    UINT flags;
+    volatile LONG watched;
 };
 struct UnknownData {  // allocators, command signatures: just hold the real object
     IUnknown* real;
@@ -216,12 +219,70 @@ HRESULT WINAPI Object_SetName(void* self, const wchar_t* name) {
     return o ? o->SetName(name) : S_OK;
 }
 
-// ---- fence: PC slots 8 GetCompletedValue, 9 SetEventOnCompletion, 10 Signal
-UINT64 WINAPI Fence_GetCompletedValue(void* self) { return fence_of(self)->GetCompletedValue(); }
-HRESULT WINAPI Fence_SetEventOnCompletion(void* self, UINT64 value, HANDLE event) {
-    return fence_of(self)->SetEventOnCompletion(value, event);
+// ---- fence: PC slots 8 GetCompletedValue, 9 SetEventOnCompletion, 10 Signal, 11 GetCreationFlags;
+// console slot 12 GetGPUVirtualAddress (VIctory fence.rs: the value's address; GPU addresses
+// are CPU addresses there, and the game spins on it with MONITORX/MWAITX at game+0x4fb0bd7).
+// PC fence values are not in CPU memory, so each fence keeps a mirror. Once the game has asked
+// for the address, a watcher thread copies the real completed value into the mirror; CPU
+// Signal and GetCompletedValue update it too. The larger of the two is the value (a command
+// list may also write the mirror directly, as the console's bottom-of-pipe writes do).
+void raise_mirror(FenceData* d, UINT64 v) {
+    UINT64 cur = d->mirror;
+    while (v > cur) {
+        UINT64 seen = (UINT64)InterlockedCompareExchange64((volatile LONG64*)&d->mirror, (LONG64)v, (LONG64)cur);
+        if (seen == cur) break;
+        cur = seen;
+    }
 }
-HRESULT WINAPI Fence_Signal(void* self, UINT64 value) { return fence_of(self)->Signal(value); }
+SRWLOCK g_watchLock = SRWLOCK_INIT;
+std::vector<FenceData*>* g_watched;
+DWORD WINAPI fence_watcher(void*) {
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    for (;;) {
+        AcquireSRWLockShared(&g_watchLock);
+        for (FenceData* d : *g_watched) raise_mirror(d, d->real->GetCompletedValue());
+        ReleaseSRWLockShared(&g_watchLock);
+        LARGE_INTEGER due;
+        due.QuadPart = -2500;  // 250 us
+        if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
+        else Sleep(1);
+    }
+}
+UINT64 WINAPI Fence_GetCompletedValue(void* self) {
+    FenceData* d = data<FenceData>(self);
+    raise_mirror(d, d->real->GetCompletedValue());
+    return d->mirror;
+}
+HRESULT WINAPI Fence_SetEventOnCompletion(void* self, UINT64 value, HANDLE event) {
+    FenceData* d = data<FenceData>(self);
+    if (d->mirror >= value) return event ? (SetEvent(event), S_OK) : S_OK;
+    return d->real->SetEventOnCompletion(value, event);
+}
+HRESULT WINAPI Fence_Signal(void* self, UINT64 value) {
+    FenceData* d = data<FenceData>(self);
+    HRESULT hr = d->real->Signal(value);
+    if (SUCCEEDED(hr)) {
+        if (value < d->mirror) InterlockedExchange64((volatile LONG64*)&d->mirror, (LONG64)value);  // a CPU signal may lower it
+        else raise_mirror(d, value);
+    }
+    return hr;
+}
+UINT WINAPI Fence_GetCreationFlags(void* self) { return data<FenceData>(self)->flags; }
+UINT64 WINAPI Fence_GetGPUVirtualAddress(void* self) {
+    FenceData* d = data<FenceData>(self);
+    if (!InterlockedExchange(&d->watched, 1)) {
+        raise_mirror(d, d->real->GetCompletedValue());
+        AcquireSRWLockExclusive(&g_watchLock);
+        if (!g_watched) {
+            g_watched = new std::vector<FenceData*>;
+            CloseHandle(CreateThread(nullptr, 0, fence_watcher, nullptr, 0, nullptr));
+            lh::log("fence #12 GetGPUVirtualAddress: fence values mirrored in CPU memory (watcher thread started)");
+        }
+        g_watched->push_back(d);
+        ReleaseSRWLockExclusive(&g_watchLock);
+    }
+    return (UINT64)&d->mirror;
+}
 
 // ---- command queue: PC slots 14 Signal, 15 Wait, 16 GetTimestampFrequency
 HRESULT WINAPI Queue_Signal(void* self, void* fence, UINT64 value) {
@@ -296,6 +357,8 @@ HRESULT WINAPI Device_CreateFence(void* self, UINT64 initial, D3D12_FENCE_FLAGS 
         return E_OUTOFMEMORY;
     }
     data<FenceData>(obj)->real = f;
+    data<FenceData>(obj)->mirror = initial;
+    data<FenceData>(obj)->flags = (UINT)flags;
     *out = obj;
     return S_OK;
 }
@@ -2418,6 +2481,8 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         g_fenceVt[8] = (void*)&Fence_GetCompletedValue;
         g_fenceVt[9] = (void*)&Fence_SetEventOnCompletion;
         g_fenceVt[10] = (void*)&Fence_Signal;
+        g_fenceVt[11] = (void*)&Fence_GetCreationFlags;
+        g_fenceVt[12] = (void*)&Fence_GetGPUVirtualAddress;
         void** vt = lh::probe_vtable_copy();
         vt[0] = (void*)&Device_QueryInterface;
         vt[133] = (void*)&Device_CreatePlacedResourceX;
