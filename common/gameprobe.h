@@ -31,6 +31,8 @@ inline void* g_checkTramp = nullptr;
 inline void* g_rootTramp = nullptr;
 inline void* g_openTramp = nullptr;
 inline void* g_loadTramp = nullptr;
+inline void* g_readTramp = nullptr;
+inline thread_local int t_inLoad = 0;
 
 // One line per shader object: pointer, hash (+0x18), bytecode (+0x8) and its first 4 bytes.
 inline void describe_shader(const char* name, uint64_t s) {
@@ -140,10 +142,50 @@ inline unsigned char load_hook(void* effect, void* stream, void* base, unsigned 
             stream, base, size, a5, a6);
         dump_memory("stream", (uint64_t)stream, 0x40);
         if (base) dump_memory("file bytes", (uint64_t)base, 0x40);
+        // The stream holds the whole file in its buffer (+0x10 pointer, +0x24 bytes in it).
+        // Count compressed-shader headers (e7 dc 0d 00) in it.
+        const uint64_t buf = read_u64((uint64_t)stream + 0x10);
+        const uint32_t fill = (uint32_t)(read_u64((uint64_t)stream + 0x24) & 0xffffffff);
+        if (buf && fill && fill < (64u << 20)) {
+            const uint8_t* b = (const uint8_t*)buf;
+            uint32_t count = 0, first = 0xffffffff;
+            if (!IsBadReadPtr(b, fill))
+                for (uint32_t i = 0; i + 4 <= fill; i++)
+                    if (b[i] == 0xe7 && b[i + 1] == 0xdc && b[i + 2] == 0x0d && b[i + 3] == 0x00) {
+                        if (first == 0xffffffff) first = i;
+                        count++;
+                    }
+            log("  stream buffer %016llx, %u bytes: %u compressed-shader headers (first at +0x%x)",
+                (unsigned long long)buf, fill, count, first);
+        }
     }
+    t_inLoad++;
     const unsigned char ok = ((LoadFn)g_loadTramp)(effect, stream, base, size, a5, a6);
+    t_inLoad--;
     if (k <= 40) log("probe: effect load #%ld -> %u", k, ok);
     return ok;
+}
+
+// game+0x51d2260: read from a stream (rcx stream, rdx dest, r8d size) -> bytes read.
+// Only while an effect loads, only reads of at least 64 bytes: show what the stream holds there.
+typedef int (*ReadFn)(void*, void*, int);
+inline int read_hook(void* stream, void* dest, int size) {
+    if (t_inLoad && size >= 64) {
+        static volatile LONG n = 0;
+        if (InterlockedIncrement(&n) <= 40) {
+            const uint64_t st = (uint64_t)stream;
+            const uint64_t buf = read_u64(st + 0x10), cur = read_u64(st + 0x20);
+            const uint32_t cursor = (uint32_t)(cur & 0xffffffff), fill = (uint32_t)(cur >> 32);
+            uint8_t b[16] = {};
+            SIZE_T got = 0;
+            if (buf) ReadProcessMemory(GetCurrentProcess(), (const void*)(buf + cursor), b, 16, &got);
+            log("probe: effect stream read %d bytes at +0x%x (buffer holds %u, file pos %llx): "
+                "%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
+                size, cursor, fill, (unsigned long long)read_u64(st + 0x18), b[0], b[1], b[2], b[3], b[4], b[5], b[6],
+                b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+        }
+    }
+    return ((ReadFn)g_readTramp)(stream, dest, size);
 }
 
 // Hook the function at rva whose first `len` bytes must equal `expect` (whole instructions,
@@ -201,6 +243,9 @@ inline void install_game_probes() {
     static const uint8_t load[] = {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54};
     g_openTramp = hook(sp, 0x247b530, open, sizeof(open), (void*)&open_hook, "effect open");
     g_loadTramp = hook(sp, 0x247b6c0, load, sizeof(load), (void*)&load_hook, "effect load");
+    // push rsi; push rdi; push rbp; push rbx; sub rsp, 0x28
+    static const uint8_t rd[] = {0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28};
+    g_readTramp = hook(sp, 0x51d2260, rd, sizeof(rd), (void*)&read_hook, "stream read");
     DWORD old;
     VirtualProtect(stubs, 0x1000, PAGE_EXECUTE_READ, &old);
     FlushInstructionCache(GetCurrentProcess(), stubs, 0x1000);
