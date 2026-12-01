@@ -1,14 +1,14 @@
 LIBRARY "xmem.dll"
 EXPORTS
-    XMemAlloc=lh_stub_0
-    XMemAllocDefault=lh_stub_1
-    XMemAllocatePhysicalPages=lh_stub_2
-    XMemFree=lh_stub_3
-    XMemFreeDefault=lh_stub_4
-    XMemFreePhysicalPages=lh_stub_5
+    XMemAlloc=lh_XMemAlloc
+    XMemAllocDefault=lh_XMemAllocDefault
+    XMemAllocatePhysicalPages=lh_XMemAllocatePhysicalPages
+    XMemFree=lh_XMemFree
+    XMemFreeDefault=lh_XMemFreeDefault
+    XMemFreePhysicalPages=lh_XMemFreePhysicalPages
     XMemGetWorkingSetStatistics=lh_stub_6
-    XMemIsToolsMemAvailable=lh_stub_7
-    XMemMapPhysicalPages=lh_stub_8
-    XMemMapPhysicalPagesScatter=lh_stub_9
+    XMemIsToolsMemAvailable=lh_XMemIsToolsMemAvailable
+    XMemMapPhysicalPages=lh_XMemMapPhysicalPages
+    XMemMapPhysicalPagesScatter=lh_XMemMapPhysicalPagesScatter
     XMemTransferMemory=lh_stub_10
-    XMemVirtualAlloc=lh_stub_11
+    XMemVirtualAlloc=lh_XMemVirtualAlloc

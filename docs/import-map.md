@@ -4,7 +4,7 @@ Generated from `game_scarlett_master.exe` (build timestamp 0x6AF783D4) by `tools
 
 - **587** imported functions across **68** DLLs
 - **477** load straight from Windows (56 DLLs)
-- **110** are Xbox-only and go through Lockhart shims — **1 implemented**
+- **110** are Xbox-only and go through Lockhart shims — **11 implemented**
 
 ## Xbox-only DLLs
 
@@ -15,7 +15,7 @@ Generated from `game_scarlett_master.exe` (build timestamp 0x6AF783D4) by `tools
 | Audio | `xapu.dll` | `shims/lh_xapu` | 0/5 | Xbox audio processor queue -> software |
 | Graphics | `d3d12_xs.dll` | `shims/lh_d3d12_xs` | 0/3 | Translate Xbox D3D12 (D3D12.X) to PC D3D12; shader translation + cache |
 | Input | `GameInput.dll` | `shims/lh_gameinput` | 1/1 | Forward to the PC GameInput runtime |
-| Memory | `xmem.dll` | `shims/lh_xmem` | 0/12 | Emulate physical-page allocation on VirtualAlloc; budget for 6 GB VRAM |
+| Memory | `xmem.dll` | `shims/lh_xmem` | 10/12 | Emulate physical-page allocation on VirtualAlloc; budget for 6 GB VRAM |
 | Online | `libHttpClient.GDK.dll` | `shims/lh_httpclient` | 0/38 | Offline: every request fails cleanly |
 | Ray tracing | `XboxBvhBuilder.dll` | `shims/lh_xboxbvh` | 0/7 | Disabled on laptop profile; no-op builds |
 | Storage | `XCRDAPI.dll` | `shims/lh_xcrdapi` | 0/1 | Xbox DirectStorage -> PC DirectStorage / plain async file IO over converted data |
@@ -59,18 +59,18 @@ Generated from `game_scarlett_master.exe` (build timestamp 0x6AF783D4) by `tools
 - [x] `#1`
 
 ### `xmem.dll` (`shims/lh_xmem`)
-- [ ] `XMemAlloc`
-- [ ] `XMemAllocDefault`
-- [ ] `XMemAllocatePhysicalPages`
-- [ ] `XMemFree`
-- [ ] `XMemFreeDefault`
-- [ ] `XMemFreePhysicalPages`
+- [x] `XMemAlloc`
+- [x] `XMemAllocDefault`
+- [x] `XMemAllocatePhysicalPages`
+- [x] `XMemFree`
+- [x] `XMemFreeDefault`
+- [x] `XMemFreePhysicalPages`
 - [ ] `XMemGetWorkingSetStatistics`
-- [ ] `XMemIsToolsMemAvailable`
-- [ ] `XMemMapPhysicalPages`
-- [ ] `XMemMapPhysicalPagesScatter`
+- [x] `XMemIsToolsMemAvailable`
+- [x] `XMemMapPhysicalPages`
+- [x] `XMemMapPhysicalPagesScatter`
 - [ ] `XMemTransferMemory`
-- [ ] `XMemVirtualAlloc`
+- [x] `XMemVirtualAlloc`
 
 ### `libHttpClient.GDK.dll` (`shims/lh_httpclient`)
 - [ ] `HCCleanupAsync`

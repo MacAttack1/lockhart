@@ -1,0 +1,503 @@
+// lh_xmem - PC replacement for the Xbox GameOS memory API (xmem.dll).
+//
+// How the game uses it (from its call sites in game_scarlett_master.exe 1.0.2.1):
+//   * XMemVirtualAlloc(addr, size, type, xmemFlags, protect) - same order as VirtualAlloc
+//     with a 64-bit XMem flags argument in 4th place. Observed types:
+//       0x20003000  large pages, reserve+commit       -> plain committed memory, 2 MB aligned
+//       0x20403000  64K pages,  reserve+commit       -> plain committed memory
+//       0x20402000  64K pages,  reserve only         -> "mappable" range for physical pages
+//     The game computes page counts as size >> 16, so physical pages are 64 KB.
+//   * XMemAllocatePhysicalPages + XMemMapPhysicalPages map the SAME physical pages into two
+//     reservations (a CPU view and a GPU view), so physical pages must be shareable memory.
+//   * The game exports __XMemAllocationHooks__ {alloc, free}; XMemAlloc/XMemFree go through
+//     them, and the game's hooks fall back to XMemAllocDefault/XMemFreeDefault.
+//
+// PC emulation:
+//   * Each XMemAllocatePhysicalPages call creates one pagefile-backed section; a "PFN" is
+//     (section id << 20 | 64 KB page index). Consecutive PFNs = contiguous memory, so 2 MB
+//     clusters (32 consecutive pages) work naturally.
+//   * Mappable reservations are Windows placeholders (VirtualAlloc2 + MEM_RESERVE_PLACEHOLDER)
+//     split into 64 KB slots; mapping a page = MapViewOfFile3 into a slot. This is exactly how
+//     Windows lets one piece of memory appear at several addresses.
+//   * The game's own VirtualAlloc/VirtualFree imports are redirected here so that freeing or
+//     committing inside a placeholder reservation is handled correctly.
+#include "stub_runtime.h"
+#include <algorithm>
+#include <map>
+#include <unordered_set>
+#include <vector>
+
+#ifndef MEM_RESERVE_PLACEHOLDER
+#define MEM_RESERVE_PLACEHOLDER 0x00040000
+#endif
+#ifndef MEM_REPLACE_PLACEHOLDER
+#define MEM_REPLACE_PLACEHOLDER 0x00004000
+#endif
+#ifndef MEM_PRESERVE_PLACEHOLDER
+#define MEM_PRESERVE_PLACEHOLDER 0x00000002
+#endif
+
+namespace {
+
+constexpr uint64_t kPage = 64 * 1024;          // physical page / mapping slot size
+constexpr uint64_t k2MB = 2 * 1024 * 1024;
+constexpr DWORD kXboxLarge = 0x20000000;       // MEM_LARGE_PAGES  (Xbox: 2 MB pages)
+constexpr DWORD kXboxPhysical = 0x00400000;    // MEM_PHYSICAL     (with LARGE: 64 KB pages)
+constexpr DWORD kStdTypeMask = MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_RESET_UNDO | MEM_TOP_DOWN;
+
+// ---- dynamically resolved Windows 10 placeholder APIs (kernelbase.dll)
+typedef PVOID(WINAPI* VirtualAlloc2Fn)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+typedef PVOID(WINAPI* MapViewOfFile3Fn)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+typedef BOOL(WINAPI* UnmapViewOfFile2Fn)(HANDLE, PVOID, ULONG);
+VirtualAlloc2Fn pVirtualAlloc2;
+MapViewOfFile3Fn pMapViewOfFile3;
+UnmapViewOfFile2Fn pUnmapViewOfFile2;
+
+// ---- the real Windows functions (the game's IAT is redirected to our hooks)
+typedef LPVOID(WINAPI* VirtualAllocFn)(LPVOID, SIZE_T, DWORD, DWORD);
+typedef BOOL(WINAPI* VirtualFreeFn)(LPVOID, SIZE_T, DWORD);
+VirtualAllocFn realVirtualAlloc = VirtualAlloc;
+VirtualFreeFn realVirtualFree = VirtualFree;
+
+bool trace() {
+    static int v = -1;
+    if (v < 0) {
+        char b[4] = {};
+        v = GetEnvironmentVariableA("LH_XMEM_TRACE", b, sizeof(b)) && b[0] == '1';
+    }
+    return v == 1;
+}
+#define TRACE(...) do { if (trace()) lh::log(__VA_ARGS__); } while (0)
+
+SRWLOCK g_lock = SRWLOCK_INIT;
+struct Lock {
+    Lock() { AcquireSRWLockExclusive(&g_lock); }
+    ~Lock() { ReleaseSRWLockExclusive(&g_lock); }
+};
+
+// ---- physical memory
+struct Section {
+    HANDLE handle;
+    uint64_t pages;
+    uint64_t live;  // pages not yet freed
+};
+std::map<uint64_t, Section> g_sections;
+uint64_t g_nextSection = 1;
+uint64_t g_physBytes = 0, g_physPeak = 0;
+
+inline uint64_t pfn_make(uint64_t id, uint64_t idx) { return (id << 20) | idx; }
+inline uint64_t pfn_section(uint64_t pfn) { return pfn >> 20; }
+inline uint64_t pfn_index(uint64_t pfn) { return pfn & 0xFFFFF; }
+
+// ---- mappable reservations
+enum Slot : uint8_t { Placeholder, View, Private };
+struct Reservation {
+    uint8_t* base;
+    uint64_t size;
+    uint64_t pageSize;  // 64 KB or 2 MB: how many bytes one PFN in a map call covers
+    DWORD protect;
+    std::vector<uint8_t> slots;  // one per 64 KB
+};
+std::map<uint8_t*, Reservation> g_res;  // keyed by base
+
+Reservation* find_res(const void* p) {
+    auto u = (uint8_t*)p;
+    auto it = g_res.upper_bound(u);
+    if (it == g_res.begin()) return nullptr;
+    --it;
+    Reservation& r = it->second;
+    return (u >= r.base && u < r.base + r.size) ? &r : nullptr;
+}
+
+DWORD clean_protect(DWORD p) {
+    p &= 0x7FF;  // keep PAGE_* access + GUARD/NOCACHE/WRITECOMBINE; drop Xbox GPU bits
+    if (!(p & 0xFF)) p |= PAGE_READWRITE;
+    return p;
+}
+
+// GPU-only Xbox views come in as no-access for the CPU; on PC our graphics layer reads them.
+DWORD view_protect(DWORD p) {
+    p &= 0xFF;
+    return (p == PAGE_NOACCESS) ? PAGE_READWRITE : p;
+}
+
+// Return one slot to placeholder state.
+bool slot_to_placeholder(Reservation& r, size_t i) {
+    uint8_t* a = r.base + i * kPage;
+    bool ok = true;
+    if (r.slots[i] == View) ok = pUnmapViewOfFile2(GetCurrentProcess(), a, MEM_PRESERVE_PLACEHOLDER);
+    else if (r.slots[i] == Private) ok = realVirtualFree(a, kPage, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+    if (ok) r.slots[i] = Placeholder;
+    else lh::log("xmem: could not reset slot %p (error %lu)", a, GetLastError());
+    return ok;
+}
+
+bool slot_map(Reservation& r, size_t i, uint64_t pfn) {
+    auto s = g_sections.find(pfn_section(pfn));
+    if (s == g_sections.end() || pfn_index(pfn) >= s->second.pages) {
+        lh::log("xmem: map of unknown PFN 0x%llx", (unsigned long long)pfn);
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    if (r.slots[i] != Placeholder && !slot_to_placeholder(r, i)) return false;
+    uint8_t* a = r.base + i * kPage;
+    void* v = pMapViewOfFile3(s->second.handle, GetCurrentProcess(), a, pfn_index(pfn) * kPage, kPage,
+                              MEM_REPLACE_PLACEHOLDER, view_protect(r.protect), nullptr, 0);
+    if (v != a) {
+        lh::log("xmem: MapViewOfFile3 failed at %p (error %lu)", a, GetLastError());
+        return false;
+    }
+    r.slots[i] = View;
+    return true;
+}
+
+bool slot_commit(Reservation& r, size_t i, DWORD protect) {
+    if (r.slots[i] == Private) return true;
+    if (r.slots[i] == View && !slot_to_placeholder(r, i)) return false;
+    uint8_t* a = r.base + i * kPage;
+    void* v = pVirtualAlloc2(GetCurrentProcess(), a, kPage, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                             view_protect(protect), nullptr, 0);
+    if (v != a) {
+        lh::log("xmem: commit into placeholder failed at %p (error %lu)", a, GetLastError());
+        return false;
+    }
+    r.slots[i] = Private;
+    return true;
+}
+
+void release_reservation(Reservation& r) {
+    for (size_t i = 0; i < r.slots.size(); i++) {
+        uint8_t* a = r.base + i * kPage;
+        if (r.slots[i] == View) pUnmapViewOfFile2(GetCurrentProcess(), a, 0);
+        else realVirtualFree(a, 0, MEM_RELEASE);  // placeholder or private slot
+    }
+    uint8_t* key = r.base;  // copy: r lives inside the map node being erased
+    TRACE("xmem: released reservation %p (%llu MB)", key, (unsigned long long)(r.size >> 20));
+    g_res.erase(key);
+}
+
+void* alloc_aligned(void* addr, SIZE_T size, DWORD type, DWORD protect, uint64_t align) {
+    if (!addr && align > kPage && pVirtualAlloc2) {
+        MEM_ADDRESS_REQUIREMENTS req{};
+        req.Alignment = align;
+        MEM_EXTENDED_PARAMETER p{};
+        p.Type = MemExtendedParameterAddressRequirements;
+        p.Pointer = &req;
+        size = (size + align - 1) & ~(align - 1);
+        return pVirtualAlloc2(GetCurrentProcess(), nullptr, size, type, protect, &p, 1);
+    }
+    return realVirtualAlloc(addr, size, type, protect);
+}
+
+// ---- small-allocation tracking for XMemAllocDefault
+std::unordered_set<void*> g_bigAllocs;
+
+}  // namespace
+
+// =====================================================================================
+// Allocator: the game's hooks, with our default as fallback
+// =====================================================================================
+struct XMemHooks {
+    void*(WINAPI* alloc)(SIZE_T, ULONGLONG);
+    void(WINAPI* free)(void*, ULONGLONG);
+};
+static XMemHooks* game_hooks() {
+    static XMemHooks* h = (XMemHooks*)GetProcAddress(GetModuleHandleW(nullptr), "__XMemAllocationHooks__");
+    return h;
+}
+
+LH_EXPORT(lh_XMemAllocDefault, "XMemAllocDefault")
+extern "C" void* WINAPI lh_XMemAllocDefault(SIZE_T size, ULONGLONG attributes) {
+    if (size == 0) size = 1;
+    if (size >= 16 * 1024) {  // page-granular, 64 KB aligned, already zeroed
+        void* p = realVirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (p) {
+            Lock l;
+            g_bigAllocs.insert(p);
+        } else {
+            lh::log("XMemAllocDefault: out of memory for %zu bytes (attr 0x%llx)", size, attributes);
+        }
+        return p;
+    }
+    // Alignment is encoded in the attributes; we don't rely on the bit layout and instead
+    // align to the size rounded up to a power of two (max 4 KB), which covers any sane request.
+    size_t align = 16;
+    while (align < size && align < 4096) align <<= 1;
+    void* p = _aligned_malloc(size, align);
+    if (p) memset(p, 0, size);
+    return p;
+}
+
+LH_EXPORT(lh_XMemFreeDefault, "XMemFreeDefault")
+extern "C" void WINAPI lh_XMemFreeDefault(void* p, ULONGLONG) {
+    if (!p) return;
+    {
+        Lock l;
+        if (g_bigAllocs.erase(p)) {
+            realVirtualFree(p, 0, MEM_RELEASE);
+            return;
+        }
+    }
+    _aligned_free(p);
+}
+
+LH_EXPORT(lh_XMemAlloc, "XMemAlloc")
+extern "C" void* WINAPI lh_XMemAlloc(SIZE_T size, ULONGLONG attributes) {
+    XMemHooks* h = game_hooks();
+    return (h && h->alloc) ? h->alloc(size, attributes) : lh_XMemAllocDefault(size, attributes);
+}
+
+LH_EXPORT(lh_XMemFree, "XMemFree")
+extern "C" void WINAPI lh_XMemFree(void* p, ULONGLONG attributes) {
+    XMemHooks* h = game_hooks();
+    if (h && h->free) h->free(p, attributes);
+    else lh_XMemFreeDefault(p, attributes);
+}
+
+// =====================================================================================
+// Virtual memory
+// =====================================================================================
+LH_EXPORT(lh_XMemVirtualAlloc, "XMemVirtualAlloc")
+extern "C" void* WINAPI lh_XMemVirtualAlloc(void* addr, SIZE_T size, DWORD type, ULONGLONG xflags, DWORD protect) {
+    const bool large = (type & kXboxLarge) != 0;
+    const bool phys64k = large && (type & kXboxPhysical);
+    const uint64_t pageSize = phys64k ? kPage : (large ? k2MB : 4096);
+    const DWORD wtype = type & kStdTypeMask;
+    const DWORD wprot = clean_protect(protect);
+    TRACE("XMemVirtualAlloc(%p, 0x%zx, type 0x%lx, flags 0x%llx, prot 0x%lx)", addr, size, type, xflags, protect);
+
+    Lock l;
+    // Committing inside one of our placeholder reservations.
+    if (addr && (wtype & MEM_COMMIT)) {
+        if (Reservation* r = find_res(addr)) {
+            uint64_t first = ((uint8_t*)addr - r->base) / kPage;
+            uint64_t last = ((uint8_t*)addr + size - 1 - r->base) / kPage;
+            for (uint64_t i = first; i <= last && i < r->slots.size(); i++)
+                if (!slot_commit(*r, (size_t)i, wprot)) return nullptr;
+            return addr;
+        }
+    }
+
+    // Reserve-only with Xbox page sizes: a range that physical pages get mapped into.
+    if (large && (wtype & MEM_RESERVE) && !(wtype & MEM_COMMIT)) {
+        uint64_t sz = (size + pageSize - 1) & ~(pageSize - 1);
+        MEM_ADDRESS_REQUIREMENTS req{};
+        req.Alignment = pageSize > kPage ? pageSize : 0;
+        MEM_EXTENDED_PARAMETER p{};
+        p.Type = MemExtendedParameterAddressRequirements;
+        p.Pointer = &req;
+        auto base = (uint8_t*)pVirtualAlloc2(GetCurrentProcess(), addr, sz, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                                            PAGE_NOACCESS, addr ? nullptr : &p, addr ? 0 : 1);
+        if (!base) {
+            lh::log("XMemVirtualAlloc: placeholder reserve of %llu MB failed (error %lu)",
+                    (unsigned long long)(sz >> 20), GetLastError());
+            return nullptr;
+        }
+        // Split into 64 KB placeholders, front to back (each call peels one slot off the front).
+        for (uint64_t off = 0; off + kPage < sz; off += kPage) {
+            if (!realVirtualFree(base + off, kPage, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+                lh::log("XMemVirtualAlloc: placeholder split failed at +0x%llx (error %lu)",
+                        (unsigned long long)off, GetLastError());
+                break;
+            }
+        }
+        Reservation r{base, sz, pageSize, wprot, std::vector<uint8_t>((size_t)(sz / kPage), Placeholder)};
+        g_res.emplace(base, std::move(r));
+        TRACE("  -> mappable reservation %p, %llu MB, %llu KB pages", base, (unsigned long long)(sz >> 20),
+              (unsigned long long)(pageSize >> 10));
+        return base;
+    }
+
+    // Everything else is ordinary memory. Keep 2 MB alignment for large-page requests.
+    void* p = alloc_aligned(addr, size, wtype, wprot, large && !phys64k ? k2MB : 0);
+    if (!p) lh::log("XMemVirtualAlloc: 0x%zx bytes type 0x%lx failed (error %lu)", size, type, GetLastError());
+    return p;
+}
+
+// =====================================================================================
+// Physical pages
+// =====================================================================================
+LH_EXPORT(lh_XMemAllocatePhysicalPages, "XMemAllocatePhysicalPages")
+extern "C" BOOL WINAPI lh_XMemAllocatePhysicalPages(ULONGLONG flags, ULONG_PTR* count, ULONG_PTR* pages) {
+    if (!count || !pages || *count == 0 || *count > 0xFFFFF) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    uint64_t bytes = (uint64_t)*count * kPage;
+    HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT,
+                                  (DWORD)(bytes >> 32), (DWORD)bytes, nullptr);
+    if (!h) {
+        lh::log("XMemAllocatePhysicalPages: %llu MB failed (error %lu)", (unsigned long long)(bytes >> 20), GetLastError());
+        *count = 0;
+        return FALSE;
+    }
+    Lock l;
+    uint64_t id = g_nextSection++;
+    g_sections[id] = Section{h, *count, *count};
+    for (ULONG_PTR i = 0; i < *count; i++) pages[i] = (ULONG_PTR)pfn_make(id, i);
+    g_physBytes += bytes;
+    if (g_physBytes > g_physPeak) g_physPeak = g_physBytes;
+    TRACE("XMemAllocatePhysicalPages(flags 0x%llx, %llu pages) -> section %llu; total %llu MB", flags,
+          (unsigned long long)*count, (unsigned long long)id, (unsigned long long)(g_physBytes >> 20));
+    return TRUE;
+}
+
+LH_EXPORT(lh_XMemFreePhysicalPages, "XMemFreePhysicalPages")
+extern "C" BOOL WINAPI lh_XMemFreePhysicalPages(ULONG_PTR count, ULONG_PTR* pages) {
+    if (!pages) return FALSE;
+    Lock l;
+    for (ULONG_PTR i = 0; i < count; i++) {
+        auto s = g_sections.find(pfn_section(pages[i]));
+        if (s == g_sections.end()) continue;
+        g_physBytes -= kPage;
+        if (--s->second.live == 0) {  // views keep the memory alive until they are unmapped
+            CloseHandle(s->second.handle);
+            g_sections.erase(s);
+        }
+    }
+    return TRUE;
+}
+
+LH_EXPORT(lh_XMemMapPhysicalPages, "XMemMapPhysicalPages")
+extern "C" void* WINAPI lh_XMemMapPhysicalPages(void* va, ULONG_PTR count, ULONG_PTR* pages) {
+    Lock l;
+    Reservation* r = find_res(va);
+    if (!r) {
+        lh::log("XMemMapPhysicalPages: %p is not in a mappable reservation", va);
+        SetLastError(ERROR_INVALID_ADDRESS);
+        return nullptr;
+    }
+    const uint64_t per = r->pageSize / kPage;  // slots covered by one PFN (1, or 32 for 2 MB)
+    const uint64_t first = ((uint8_t*)va - r->base) / kPage;
+    for (ULONG_PTR i = 0; i < count; i++) {
+        for (uint64_t k = 0; k < per; k++) {
+            uint64_t slot = first + i * per + k;
+            if (slot >= r->slots.size()) {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return nullptr;
+            }
+            bool ok = pages ? slot_map(*r, (size_t)slot, pages[i] + k) : slot_to_placeholder(*r, (size_t)slot);
+            if (!ok) return nullptr;
+        }
+    }
+    return va;
+}
+
+LH_EXPORT(lh_XMemMapPhysicalPagesScatter, "XMemMapPhysicalPagesScatter")
+extern "C" BOOL WINAPI lh_XMemMapPhysicalPagesScatter(void** vas, ULONG_PTR count, ULONG_PTR* pages) {
+    if (!vas) return FALSE;
+    Lock l;
+    for (ULONG_PTR i = 0; i < count; i++) {
+        Reservation* r = find_res(vas[i]);
+        if (!r) {
+            lh::log("XMemMapPhysicalPagesScatter: %p is not in a mappable reservation", vas[i]);
+            SetLastError(ERROR_INVALID_ADDRESS);
+            return FALSE;
+        }
+        size_t slot = (size_t)(((uint8_t*)vas[i] - r->base) / kPage);
+        bool ok = (pages && pages[i]) ? slot_map(*r, slot, pages[i]) : slot_to_placeholder(*r, slot);
+        if (!ok) return FALSE;
+    }
+    return TRUE;
+}
+
+// =====================================================================================
+// Diagnostics
+// =====================================================================================
+LH_EXPORT(lh_XMemIsToolsMemAvailable, "XMemIsToolsMemAvailable")
+extern "C" BOOL WINAPI lh_XMemIsToolsMemAvailable() { return FALSE; }  // retail: no dev-kit tools memory
+
+// =====================================================================================
+// Hooks on the game's own VirtualAlloc / VirtualFree imports
+// =====================================================================================
+static LPVOID WINAPI hook_VirtualAlloc(LPVOID addr, SIZE_T size, DWORD type, DWORD protect) {
+    if (addr) {
+        Lock l;
+        if (Reservation* r = find_res(addr)) {
+            if (!(type & MEM_COMMIT)) return addr;  // already reserved
+            uint64_t first = ((uint8_t*)addr - r->base) / kPage;
+            uint64_t last = ((uint8_t*)addr + size - 1 - r->base) / kPage;
+            for (uint64_t i = first; i <= last && i < r->slots.size(); i++)
+                if (!slot_commit(*r, (size_t)i, clean_protect(protect))) return nullptr;
+            return addr;
+        }
+    }
+    return realVirtualAlloc(addr, size, type, protect);
+}
+
+static BOOL WINAPI hook_VirtualFree(LPVOID addr, SIZE_T size, DWORD type) {
+    {
+        Lock l;
+        if (Reservation* r = find_res(addr)) {
+            if (type & MEM_RELEASE) {
+                if ((uint8_t*)addr != r->base) {
+                    SetLastError(ERROR_INVALID_PARAMETER);
+                    return FALSE;
+                }
+                release_reservation(*r);
+                return TRUE;
+            }
+            if (type & MEM_DECOMMIT) {
+                uint64_t from = (uint8_t*)addr - r->base;
+                uint64_t to = size ? from + size : r->size;
+                for (uint64_t off = from; off < to;) {
+                    size_t i = (size_t)(off / kPage);
+                    uint64_t slotEnd = (uint64_t)(i + 1) * kPage;
+                    bool whole = (off % kPage == 0) && (to >= slotEnd);
+                    if (whole) slot_to_placeholder(*r, i);
+                    else if (r->slots[i] == Private)
+                        realVirtualFree(r->base + off, (SIZE_T)(std::min(to, slotEnd) - off), MEM_DECOMMIT);
+                    off = slotEnd;
+                }
+                return TRUE;
+            }
+        }
+    }
+    return realVirtualFree(addr, size, type);
+}
+
+// Point the game's imported VirtualAlloc/VirtualFree at our hooks.
+static void patch_game_imports() {
+    auto mod = (uint8_t*)GetModuleHandleW(nullptr);
+    auto dos = (IMAGE_DOS_HEADER*)mod;
+    auto nt = (IMAGE_NT_HEADERS64*)(mod + dos->e_lfanew);
+    auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return;
+    int patched = 0;
+    for (auto d = (IMAGE_IMPORT_DESCRIPTOR*)(mod + dir.VirtualAddress); d->Name; d++) {
+        const char* dll = (const char*)(mod + d->Name);
+        if (_strnicmp(dll, "api-ms-win-core-memory", 22) != 0 && _stricmp(dll, "kernel32.dll") != 0) continue;
+        auto names = (IMAGE_THUNK_DATA64*)(mod + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
+        auto iat = (IMAGE_THUNK_DATA64*)(mod + d->FirstThunk);
+        for (; names->u1.AddressOfData; names++, iat++) {
+            if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
+            const char* fn = (const char*)((IMAGE_IMPORT_BY_NAME*)(mod + names->u1.AddressOfData))->Name;
+            void* hook = !strcmp(fn, "VirtualFree") ? (void*)hook_VirtualFree
+                       : !strcmp(fn, "VirtualAlloc") ? (void*)hook_VirtualAlloc : nullptr;
+            if (!hook) continue;
+            DWORD old;
+            VirtualProtect(&iat->u1.Function, sizeof(void*), PAGE_READWRITE, &old);
+            iat->u1.Function = (ULONGLONG)hook;
+            VirtualProtect(&iat->u1.Function, sizeof(void*), old, &old);
+            patched++;
+        }
+    }
+    lh::log("xmem: redirected %d VirtualAlloc/VirtualFree imports", patched);
+}
+
+BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+        pVirtualAlloc2 = (VirtualAlloc2Fn)GetProcAddress(kb, "VirtualAlloc2");
+        pMapViewOfFile3 = (MapViewOfFile3Fn)GetProcAddress(kb, "MapViewOfFile3");
+        pUnmapViewOfFile2 = (UnmapViewOfFile2Fn)GetProcAddress(kb, "UnmapViewOfFile2");
+        if (!pVirtualAlloc2 || !pMapViewOfFile3 || !pUnmapViewOfFile2) {
+            MessageBoxA(nullptr, "Lockhart needs Windows 10 version 1803 or newer.", "Lockhart", MB_ICONERROR);
+            return FALSE;
+        }
+        patch_game_imports();
+    } else if (reason == DLL_PROCESS_DETACH) {
+        lh::log("xmem: peak physical memory %llu MB", (unsigned long long)(g_physPeak >> 20));
+    }
+    return TRUE;
+}
