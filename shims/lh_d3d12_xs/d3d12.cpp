@@ -594,6 +594,9 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
         // memory do NOT reach it yet - logged loudly so it can be fixed when it matters.
         lh::log("  NOT SHARED (%s; needs %llu bytes, %llu contiguous) - using separate GPU memory", why,
                 info.SizeInBytes, contiguous);
+        typedef void(WINAPI * DescribeFn)(const void*, uint64_t);
+        if (auto describe = (DescribeFn)GetProcAddress(GetModuleHandleW(L"xmem.dll"), "LockhartDescribe"))
+            describe((void*)address, desc->Width);
         D3D12_HEAP_PROPERTIES hp = {};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC cd = pc;
@@ -616,6 +619,89 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
     d->real = r;
     d->xboxAddress = address;
     d->desc = *desc;
+    *out = obj;
+    return S_OK;
+}
+
+// ------------------------------------------------------------------ descriptor heaps
+// device #14 CreateDescriptorHeap(desc, riid, &heap). From the caller (game+0x1cf3280) the Xbox
+// desc is the PC one plus two fields: {Type, NumDescriptors, Flags, NodeMask, address, size}.
+// With address != 0 the game hands over its own memory for the descriptors and asserts that
+// GetCPUDescriptorHandleForHeapStart returns that address. The game reads the heap starts with
+// slots 9/10 returning the handle in RAX (no hidden struct pointer, unlike PC headers' ABI) and
+// computes GPU handles as CPU handle + (gpuStart - cpuStart).
+//
+// PC: a real descriptor heap. When the game supplied an address it gets that address back as its
+// CPU handle space, and the heap is recorded so view creation can translate those handles.
+struct XboxHeapDesc {
+    UINT Type, NumDescriptors, Flags, NodeMask;
+    uint64_t address, size;
+};
+struct HeapData {
+    ID3D12DescriptorHeap* real;
+    uint64_t cpuStart;      // CPU handle space the game uses (its own memory, or the real start)
+    uint64_t realCpuStart;  // the real heap's CPU handle start
+    uint64_t gpuStart;      // real GPU handle start (0 if not shader visible)
+    D3D12_DESCRIPTOR_HEAP_DESC desc;
+    UINT increment;
+};
+void** g_heapVt;
+SRWLOCK g_heapTableLock = SRWLOCK_INIT;
+std::map<uint64_t, HeapData*> g_heapsByCpu;  // keyed by game-visible CPU start
+
+D3D12_CPU_DESCRIPTOR_HANDLE real_cpu_handle(uint64_t gameHandle) {  // for view creation (later)
+    D3D12_CPU_DESCRIPTOR_HANDLE h{(SIZE_T)gameHandle};
+    AcquireSRWLockShared(&g_heapTableLock);
+    auto it = g_heapsByCpu.upper_bound(gameHandle);
+    if (it != g_heapsByCpu.begin()) {
+        HeapData* d = (--it)->second;
+        uint64_t span = (uint64_t)d->desc.NumDescriptors * d->increment;
+        if (gameHandle - d->cpuStart < span) h.ptr = (SIZE_T)(d->realCpuStart + (gameHandle - d->cpuStart));
+    }
+    ReleaseSRWLockShared(&g_heapTableLock);
+    return h;
+}
+
+HeapData* heap_of(void* w) { return data<HeapData>(w); }
+D3D12_DESCRIPTOR_HEAP_DESC* WINAPI Heap_GetDesc(D3D12_DESCRIPTOR_HEAP_DESC* ret, void* self) {
+    *ret = heap_of(self)->desc;
+    return ret;
+}
+uint64_t WINAPI Heap_GetCPUDescriptorHandleForHeapStart(void* self) { return heap_of(self)->cpuStart; }
+uint64_t WINAPI Heap_GetGPUDescriptorHandleForHeapStart(void* self) { return heap_of(self)->gpuStart; }
+
+HRESULT WINAPI Device_CreateDescriptorHeap(void* self, const XboxHeapDesc* x, REFIID, void** out) {
+    if (!out || !x) return E_POINTER;
+    *out = nullptr;
+    ID3D12Device* dev = data<DeviceData>(self)->real;
+    D3D12_DESCRIPTOR_HEAP_DESC pc = {};
+    pc.Type = x->Type < 4 ? (D3D12_DESCRIPTOR_HEAP_TYPE)x->Type : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    pc.NumDescriptors = x->NumDescriptors;
+    // Only CBV/SRV/UAV and sampler heaps may be shader visible on PC.
+    pc.Flags = (pc.Type <= D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && (x->Flags & 1)) ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
+                                                                                : D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    ID3D12DescriptorHeap* h = nullptr;
+    HRESULT hr = dev->CreateDescriptorHeap(&pc, __uuidof(ID3D12DescriptorHeap), (void**)&h);
+    static volatile LONG logs = 0;
+    if (InterlockedIncrement(&logs) <= 40 || FAILED(hr))
+        lh::log("device #14 CreateDescriptorHeap(type %u, %u descriptors, flags 0x%x, node 0x%x, memory 0x%llx size 0x%llx) -> 0x%08lX",
+                x->Type, x->NumDescriptors, x->Flags, x->NodeMask, x->address, x->size, (unsigned long)hr);
+    if (FAILED(hr)) return hr;
+    void* obj = lh::make_probe_object("ID3D12DescriptorHeap (Xbox)", g_heapVt, sizeof(HeapData));
+    if (!obj) {
+        h->Release();
+        return E_OUTOFMEMORY;
+    }
+    HeapData* d = heap_of(obj);
+    d->real = h;
+    d->desc = pc;
+    d->increment = dev->GetDescriptorHandleIncrementSize(pc.Type);
+    d->realCpuStart = h->GetCPUDescriptorHandleForHeapStart().ptr;
+    d->gpuStart = (pc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) ? h->GetGPUDescriptorHandleForHeapStart().ptr : 0;
+    d->cpuStart = x->address ? x->address : d->realCpuStart;
+    AcquireSRWLockExclusive(&g_heapTableLock);
+    g_heapsByCpu[d->cpuStart] = d;
+    ReleaseSRWLockExclusive(&g_heapTableLock);
     *out = obj;
     return S_OK;
 }
@@ -691,6 +777,12 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         void** vt = lh::probe_vtable_copy();
         vt[0] = (void*)&Device_QueryInterface;
         vt[133] = (void*)&Device_CreatePlacedResourceX;
+        vt[14] = (void*)&Device_CreateDescriptorHeap;
+        g_heapVt = lh::probe_vtable_copy();
+        g_heapVt[6] = (void*)&Object_SetName;
+        g_heapVt[8] = (void*)&Heap_GetDesc;
+        g_heapVt[9] = (void*)&Heap_GetCPUDescriptorHandleForHeapStart;
+        g_heapVt[10] = (void*)&Heap_GetGPUDescriptorHandleForHeapStart;
         g_resourceVt = lh::probe_vtable_copy();
         g_resourceVt[6] = (void*)&Object_SetName;
         g_resourceVt[8] = (void*)&Resource_Map;

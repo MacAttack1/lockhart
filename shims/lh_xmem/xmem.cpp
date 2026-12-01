@@ -385,7 +385,7 @@ extern "C" BOOL WINAPI lh_XMemAllocatePhysicalPages(ULONGLONG flags, ULONG_PTR* 
         return FALSE;
     }
     const uint64_t n = *count;
-    const uint64_t align = (n % 32 == 0) ? 32 : 1;  // whole 2 MB clusters start 2 MB aligned
+    const uint64_t align = 1;  // pack calls back to back (2 MB clusters only need 32 consecutive pages)
     Lock l;
     auto find_run = [&](Section& sec, uint64_t from) -> uint64_t {
         for (uint64_t i = (from + align - 1) / align * align; i + n <= sec.pages; i += align) {
@@ -540,6 +540,38 @@ extern "C" BOOL WINAPI lh_LockhartLookup(const void* va, HANDLE* section, uint64
     if (sectionSize) *sectionSize = s->second.pages * kPage;
     if (contiguous) *contiguous = (j - i) * kPage - within;
     return TRUE;
+}
+
+// Logs which sections/pages back [va, va+bytes) as runs, so a GPU buffer that could not be
+// placed shows exactly where its memory breaks apart.
+LH_EXPORT(lh_LockhartDescribe, "LockhartDescribe")
+extern "C" void WINAPI lh_LockhartDescribe(const void* va, uint64_t bytes) {
+    Lock l;
+    Reservation* r = find_res(va);
+    if (!r) {
+        lh::log("  memory %p: not in a mappable reservation", va);
+        return;
+    }
+    size_t first = (size_t)(((const uint8_t*)va - r->base) / kPage);
+    size_t last = std::min(r->slots.size(), (size_t)((((const uint8_t*)va - r->base) + bytes + kPage - 1) / kPage));
+    int shown = 0;
+    for (size_t i = first; i < last && shown < 24;) {
+        size_t j = i + 1;
+        uint64_t p = r->pfns.size() > i ? r->pfns[i] : 0;
+        if (r->slots[i] == View)
+            while (j < last && r->slots[j] == View && r->pfns[j] == p + (j - i)) j++;
+        else
+            while (j < last && r->slots[j] == r->slots[i] && r->slots[j] != View) j++;
+        if (r->slots[i] == View)
+            lh::log("  +0x%09llx: %4zu pages = section %llu pages %llu..%llu", (unsigned long long)((i - first) * kPage),
+                    j - i, (unsigned long long)pfn_section(p), (unsigned long long)pfn_index(p),
+                    (unsigned long long)(pfn_index(p) + (j - i) - 1));
+        else
+            lh::log("  +0x%09llx: %4zu pages %s", (unsigned long long)((i - first) * kPage), j - i,
+                    r->slots[i] == Placeholder ? "not mapped" : "ordinary memory");
+        shown++;
+        i = j;
+    }
 }
 
 // =====================================================================================

@@ -12,4 +12,5 @@ EXPORTS
     XMemMapPhysicalPagesScatter=lh_XMemMapPhysicalPagesScatter
     XMemTransferMemory=lh_XMemTransferMemory
     XMemVirtualAlloc=lh_XMemVirtualAlloc
+    LockhartDescribe=lh_LockhartDescribe
     LockhartLookup=lh_LockhartLookup
