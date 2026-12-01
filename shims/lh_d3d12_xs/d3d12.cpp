@@ -1012,11 +1012,15 @@ HRESULT make_committed(void* self, const D3D12_HEAP_PROPERTIES* props, UINT heap
         // installs a hook (game+0x1456a2a60) that carves GPU allocations (attributes with
         // (a & 0xC000) == 0x8000) out of a 64 MB arena, then asserts the targets used all but
         // 2 MB of it (game+0x247af25). The PC resource lives in video memory, but the same
-        // allocation is made through the hooks so the game's bookkeeping matches.
+        // allocation is made through the hooks so the game's bookkeeping matches. (The hook only
+        // applies on the thread that installed it - the same thread that creates the targets.)
         typedef void*(WINAPI * XMemAllocFn)(SIZE_T, ULONGLONG);
         static auto xalloc = (XMemAllocFn)GetProcAddress(GetModuleHandleW(L"xmem.dll"), "XMemAlloc");
         D3D12_RESOURCE_ALLOCATION_INFO info = dev->GetResourceAllocationInfo(0, 1, &rd);
-        void* mem = xalloc ? xalloc((SIZE_T)info.SizeInBytes, 0x8000) : nullptr;
+        // Attributes: allocator id 0x80 in bits 16-23 (the game's hook dispatcher at game+0x144deb430
+        // picks the hook list by that byte; its arena hook is registered on list 0x80), and the
+        // GPU memory kind 0x8000 that the arena hook itself checks for.
+        void* mem = xalloc ? xalloc((SIZE_T)info.SizeInBytes, 0x808000) : nullptr;
         lh::log("  accounted %llu bytes of game GPU memory at %p (as the Xbox runtime does)", info.SizeInBytes, mem);
     }
     void* obj = lh::make_probe_object("ID3D12Resource (Xbox)", g_resourceVt, sizeof(ResourceData));
