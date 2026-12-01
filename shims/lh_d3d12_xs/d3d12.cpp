@@ -95,10 +95,67 @@ struct QueueData {
     ID3D12CommandQueue* real;
     D3D12_COMMAND_QUEUE_DESC desc;
 };
+struct FenceData {
+    ID3D12Fence* real;
+};
 
 template <class T> T* data(void* self) { return (T*)lh::probe_data(self); }
 
 void** g_queueVt;
+void** g_fenceVt;
+
+// Every wrapped Xbox object keeps its real PC object as the first field of its data.
+IUnknown* real_of(void* wrapped) { return wrapped ? *(IUnknown**)lh::probe_data(wrapped) : nullptr; }
+ID3D12Fence* fence_of(void* wrapped) { return wrapped ? data<FenceData>(wrapped)->real : nullptr; }
+
+// ---- ID3D12Object slot 6 SetName, shared by all wrappers
+HRESULT WINAPI Object_SetName(void* self, const wchar_t* name) {
+    auto o = (ID3D12Object*)real_of(self);
+    return o ? o->SetName(name) : S_OK;
+}
+
+// ---- fence: PC slots 8 GetCompletedValue, 9 SetEventOnCompletion, 10 Signal
+UINT64 WINAPI Fence_GetCompletedValue(void* self) { return fence_of(self)->GetCompletedValue(); }
+HRESULT WINAPI Fence_SetEventOnCompletion(void* self, UINT64 value, HANDLE event) {
+    return fence_of(self)->SetEventOnCompletion(value, event);
+}
+HRESULT WINAPI Fence_Signal(void* self, UINT64 value) { return fence_of(self)->Signal(value); }
+
+// ---- command queue: PC slots 14 Signal, 15 Wait, 16 GetTimestampFrequency
+HRESULT WINAPI Queue_Signal(void* self, void* fence, UINT64 value) {
+    return data<QueueData>(self)->real->Signal(fence_of(fence), value);
+}
+HRESULT WINAPI Queue_Wait(void* self, void* fence, UINT64 value) {
+    return data<QueueData>(self)->real->Wait(fence_of(fence), value);
+}
+HRESULT WINAPI Queue_GetTimestampFrequency(void* self, UINT64* freq) {
+    return data<QueueData>(self)->real->GetTimestampFrequency(freq);
+}
+
+HRESULT WINAPI Device_CreateFence(void* self, UINT64 initial, D3D12_FENCE_FLAGS flags, REFIID, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    ID3D12Device* real = data<DeviceData>(self)->real;
+    static volatile LONG logged = 0;
+    if (InterlockedIncrement(&logged) <= 8) lh::log("device #36 CreateFence(initial %llu, flags 0x%x)", initial, (unsigned)flags);
+    if (!real) return E_FAIL;
+    // Keep only flags a PC fence accepts on a single GPU (SHARED is fine; cross-adapter is not).
+    D3D12_FENCE_FLAGS pc = (D3D12_FENCE_FLAGS)(flags & D3D12_FENCE_FLAG_SHARED);
+    ID3D12Fence* f = nullptr;
+    HRESULT hr = real->CreateFence(initial, pc, __uuidof(ID3D12Fence), (void**)&f);
+    if (FAILED(hr)) {
+        lh::log("  PC CreateFence failed 0x%08lX", (unsigned long)hr);
+        return hr;
+    }
+    void* obj = lh::make_probe_object("ID3D12Fence (Xbox)", g_fenceVt, sizeof(FenceData));
+    if (!obj) {
+        f->Release();
+        return E_OUTOFMEMORY;
+    }
+    data<FenceData>(obj)->real = f;
+    *out = obj;
+    return S_OK;
+}
 
 D3D12_HEAP_PROPERTIES* WINAPI Device_GetCustomHeapProperties(D3D12_HEAP_PROPERTIES* ret, void* self, UINT nodeMask,
                                                              D3D12_HEAP_TYPE type) {
@@ -170,9 +227,20 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
     if (!device) return S_FALSE;  // "could a device be created?" -> yes
     static void* instance = [] {
         g_queueVt = lh::probe_vtable_copy();
+        g_queueVt[6] = (void*)&Object_SetName;
+        g_queueVt[14] = (void*)&Queue_Signal;
+        g_queueVt[15] = (void*)&Queue_Wait;
+        g_queueVt[16] = (void*)&Queue_GetTimestampFrequency;
+        g_fenceVt = lh::probe_vtable_copy();
+        g_fenceVt[6] = (void*)&Object_SetName;
+        g_fenceVt[8] = (void*)&Fence_GetCompletedValue;
+        g_fenceVt[9] = (void*)&Fence_SetEventOnCompletion;
+        g_fenceVt[10] = (void*)&Fence_Signal;
         void** vt = lh::probe_vtable_copy();
+        vt[6] = (void*)&Object_SetName;
         vt[8] = (void*)&Device_CreateCommandQueue;
         vt[26] = (void*)&Device_GetCustomHeapProperties;
+        vt[36] = (void*)&Device_CreateFence;
         void* obj = lh::make_probe_object("ID3D12Device (Xbox)", vt, sizeof(DeviceData));
         if (obj) data<DeviceData>(obj)->real = create_pc_device();
         return obj;

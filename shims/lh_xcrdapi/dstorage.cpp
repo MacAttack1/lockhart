@@ -10,7 +10,8 @@
 //   #10 CreateQueue(const QueueDesc*, REFIID, void** queue)             game+0x28c95c7
 //       desc: +0 source type (u64), +8 capacity (u16), +0xA priority (i8), +0x10 name, +0x18 u64
 // Queue: #3 EnqueueRequest(const Request*) game+0x28c9a0b, #8 Close game+0x28c9637;
-//        #4 EnqueueStatus, #6 Submit, #7 CancelRequestsWithTag, #9 GetErrorEvent as on PC.
+//        #4 EnqueueStatus, #5 EnqueueSignal(fence, value), #6 Submit, #7 CancelRequestsWithTag,
+//        #9 GetErrorEvent as on PC.
 // File:  #3 Close, #4 GetFileInformation(BY_HANDLE_FILE_INFORMATION*) as on PC.
 // Status array: #3 IsComplete(index) -> bool, #4 GetHResult(index) -> HRESULT as on PC.
 // Request (0x40 bytes, built at game+0x28c99eb):
@@ -227,6 +228,14 @@ void WINAPI Queue_EnqueueStatus(void* self, void* statusArray, uint32_t index) {
     ReleaseSRWLockExclusive(&q->lock);
     InterlockedExchange(&s->entries[index].complete, 1);
 }
+// Requests run synchronously, so by the time a signal is enqueued everything before it is done:
+// signal the fence right away through its own Signal method (ID3D12Fence slot 10, implemented
+// by the d3d12_xs replacement).
+void WINAPI Queue_EnqueueSignal(void*, void* fence, uint64_t value) {
+    if (!fence) return;
+    typedef HRESULT(WINAPI * SignalFn)(void*, uint64_t);
+    ((SignalFn)(*(void***)fence)[10])(fence, value);
+}
 void WINAPI Queue_Submit(void*) {}  // requests already ran when they were enqueued
 void WINAPI Queue_CancelRequestsWithTag(void*, uint64_t, uint64_t) {}
 void WINAPI Queue_Close(void* self) {
@@ -314,7 +323,7 @@ void build_vtables() {
     g_queueVt = lh::probe_vtable_copy();
     g_queueVt[3] = (void*)&Queue_EnqueueRequest;
     g_queueVt[4] = (void*)&Queue_EnqueueStatus;
-    // #5 EnqueueSignal stays a probe: it takes a D3D12 fence, which needs the graphics layer.
+    g_queueVt[5] = (void*)&Queue_EnqueueSignal;
     g_queueVt[6] = (void*)&Queue_Submit;
     g_queueVt[7] = (void*)&Queue_CancelRequestsWithTag;
     g_queueVt[8] = (void*)&Queue_Close;
