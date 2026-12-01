@@ -544,6 +544,38 @@ extern "C" BOOL WINAPI lh_LockhartLookup(const void* va, HANDLE* section, uint64
     return TRUE;
 }
 
+// Diagnostic (gameprobe.h): which physical page backs `va`, whether that page is still handed
+// out, and every other address it is mapped at.
+extern "C" void WINAPI lh_LockhartAliases(const void* va) {
+    Lock l;
+    Reservation* r = find_res(va);
+    if (!r) {
+        lh::log("        xmem: %p is not in a mappable reservation", va);
+        return;
+    }
+    size_t i = (size_t)(((const uint8_t*)va - r->base) / kPage);
+    if (r->slots[i] != View || r->pfns.size() != r->slots.size()) {
+        lh::log("        xmem: %p is in reservation %p, slot %zu, not a mapped view (slot state %u)", va, r->base, i,
+                (unsigned)r->slots[i]);
+        return;
+    }
+    const uint64_t pfn = r->pfns[i];
+    auto s = g_sections.find(pfn_section(pfn));
+    const int state = s != g_sections.end() && pfn_index(pfn) < s->second.pages ? s->second.used[pfn_index(pfn)] : -1;
+    lh::log("        xmem: %p = section %llu page %llu (page state %d: 1 handed out, 2 freed), reservation %p page size %llu",
+            va, (unsigned long long)pfn_section(pfn), (unsigned long long)pfn_index(pfn), state, r->base,
+            (unsigned long long)r->pageSize);
+    int n = 0;
+    for (auto& kv : g_res) {
+        Reservation& o = kv.second;
+        if (o.pfns.size() != o.slots.size()) continue;
+        for (size_t j = 0; j < o.slots.size(); j++)
+            if (o.slots[j] == View && o.pfns[j] == pfn && !(&o == r && j == i) && n++ < 8)
+                lh::log("        xmem: same page also mapped at %p (reservation %p)", o.base + j * kPage, o.base);
+    }
+    if (!n) lh::log("        xmem: no other mapping of that page");
+}
+
 // Logs which sections/pages back [va, va+bytes) as runs, so a GPU buffer that could not be
 // placed shows exactly where its memory breaks apart.
 LH_EXPORT(lh_LockhartDescribe, "LockhartDescribe")

@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <cstring>
 
+extern "C" void WINAPI lh_LockhartAliases(const void* va);  // xmem.cpp
+
 namespace lh {
 
 namespace gameprobe_detail {
@@ -149,6 +151,7 @@ inline void* build_hook(void* a, void* b, void* c, void* d, void* e, void* f, vo
                         (unsigned long)mbi.Protect, (unsigned long)mbi.Type, (unsigned long)mbi.State, mbi.BaseAddress,
                         (size_t)mbi.RegionSize, mbi.AllocationBase,
                         watched(code & ~0xfffull) ? " - watched page" : "");
+                if (code) lh_LockhartAliases((const void*)code);
             }
             log("      extra args %p %p", f, g);
         }
