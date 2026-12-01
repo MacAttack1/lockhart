@@ -13,6 +13,7 @@
 // uses are logged. Stage 2: a real ID3D12Device wrapper over the PC runtime.
 #include "stub_runtime.h"
 #include "probe.h"
+#include "../../common/xboxpaths.h"
 #include <d3d12.h>
 #include <dxgi1_2.h>
 #include <map>
@@ -1238,6 +1239,39 @@ void describe_shader(const char* stage, const void* code, uint64_t size, bool ve
             }
         }
     }
+    // Save the first shaders to _lockhart\shaders so they can be examined offline, and log the
+    // DXIL program header (shader model, DXIL version) the PC runtime checks.
+    if (verbose && copy.size() == size) {
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t off, cc;
+            memcpy(&off, copy.data() + 32 + 4 * i, 4);
+            if (off + 8 + 24 > size) break;
+            memcpy(&cc, copy.data() + off, 4);
+            if (cc != 0x4C495844 /* DXIL */) continue;
+            const uint8_t* h = copy.data() + off + 8;
+            uint32_t pv, dv;
+            memcpy(&pv, h, 4);
+            memcpy(&dv, h + 12, 4);
+            static const char* kKind[] = {"ps", "vs", "gs", "hs", "ds", "cs", "lib", "?", "?", "?", "?", "?", "?", "as", "ms"};
+            uint32_t kind = pv >> 16;
+            lh::log("      DXIL program %s_%u_%u, DXIL version %u.%u", kind < 15 ? kKind[kind] : "?", (pv >> 4) & 0xF, pv & 0xF,
+                    dv >> 8, dv & 0xFF);
+        }
+        static volatile LONG dumped = 0;
+        if (InterlockedIncrement(&dumped) <= 16) {
+            std::wstring dir = lh::game_dir() + L"\\_lockhart\\shaders";
+            lh::ensure_dir(lh::game_dir() + L"\\_lockhart");
+            lh::ensure_dir(dir);
+            wchar_t name[64];
+            swprintf(name, 64, L"\\%08x%08x_%hs.dxbc", have[0], have[1], stage);
+            HANDLE f = CreateFileW((dir + name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+            if (f != INVALID_HANDLE_VALUE) {
+                DWORD w;
+                WriteFile(f, copy.data(), (DWORD)size, &w, nullptr);
+                CloseHandle(f);
+            }
+        }
+    }
     if (verbose)
         lh::log("    %s: %llu bytes, DXBC parts: %s; digest %s", stage, size, parts,
                 memcmp(have, want, 16) == 0 ? "valid" : (have[0] | have[1] | have[2] | have[3]) ? "DIFFERENT (Xbox-signed?)" : "ZERO (unsigned)");
@@ -1765,6 +1799,7 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         g_queueVt[14] = (void*)&Queue_Signal;
         g_queueVt[15] = (void*)&Queue_Wait;
         g_queueVt[16] = (void*)&Queue_GetTimestampFrequency;
+        g_queueVt[18] = (void*)&Queue_GetTimestampFrequency;  // game+0x142484180: (&freq) -> HRESULT, used as ticks/second
         g_queueVt[10] = (void*)&Queue_ExecuteCommandLists;
         g_allocVt = lh::probe_vtable_copy();
         g_allocVt[6] = (void*)&Object_SetName;
