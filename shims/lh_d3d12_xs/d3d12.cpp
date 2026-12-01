@@ -1301,6 +1301,7 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
         }
         v.Buffer.FirstElement += offset / stride;
     }
+    v.Format = (DXGI_FORMAT)host_view_format(r, (UINT)v.Format, 'S');  // same PC format rules as #18
     data<DeviceData>(self)->real->CreateShaderResourceView(r, &v, h);
 }
 
