@@ -14,6 +14,7 @@
 #include "stub_runtime.h"
 #include "probe.h"
 #include <d3d12.h>
+#include <dxgi1_2.h>
 
 namespace {
 
@@ -304,8 +305,8 @@ volatile LONG g_frameIntervalUs = 16667, g_framePeriod = 1;
 HRESULT WINAPI Device_SetFrameIntervalX(void*, void* output, UINT lengthUs, UINT period, UINT flags) {
     if (lengthUs) InterlockedExchange(&g_frameIntervalUs, (LONG)lengthUs);
     if (period) InterlockedExchange(&g_framePeriod, (LONG)period);
-    lh::log("device #78 SetFrameIntervalX(output %p, %u us, period %u, flags 0x%x) -> S_OK (%.1f fps target)", output,
-            lengthUs, period, flags, lengthUs && period ? 1e6 / ((double)lengthUs * period) : 0.0);
+    lh::log("device #78 SetFrameIntervalX(output %p, length %u us, period %u, flags 0x%x) -> S_OK", output, lengthUs,
+            period, flags);
     return S_OK;
 }
 
@@ -367,6 +368,127 @@ HRESULT WINAPI Device_CreateCommandSignature(void* self, const D3D12_COMMAND_SIG
     return wrap<UnknownData>("ID3D12CommandSignature (Xbox)", g_sigVt, sig, out);
 }
 
+// ------------------------------------------------------------------ DXGI (display information)
+// After setting up queues the game (game+0x2481ca0) asks the device for IDXGIDevice, then calls
+// IDXGIDevice::GetAdapter (slot 7) and IDXGIAdapter::EnumOutputs(0) (slot 7) to read the display
+// modes and refresh rate. A PC D3D12 device has no IDXGIDevice, so Lockhart provides one that
+// returns the real DXGI adapter of the device's GPU. On laptops the built-in screen is usually
+// wired to the integrated GPU, so the discrete GPU reports no outputs: EnumOutputs then falls
+// back to the output of whichever adapter actually drives the display.
+struct DxgiAdapterData {
+    IDXGIAdapter1* real;
+};
+struct DxgiDeviceData {
+    void* adapterWrapper;
+};
+void** g_dxgiDeviceVt;
+void** g_dxgiAdapterVt;
+const IID kIID_IDXGIDevice = {0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
+
+IDXGIFactory1* dxgi_factory() {
+    static IDXGIFactory1* f = [] {
+        typedef HRESULT(WINAPI * Fn)(REFIID, void**);
+        HMODULE m = LoadLibraryW(L"dxgi.dll");
+        auto create = m ? (Fn)GetProcAddress(m, "CreateDXGIFactory1") : nullptr;
+        IDXGIFactory1* out = nullptr;
+        if (!create || FAILED(create(__uuidof(IDXGIFactory1), (void**)&out))) lh::log("dxgi: CreateDXGIFactory1 failed");
+        return out;
+    }();
+    return f;
+}
+
+IDXGIAdapter1* adapter_for_luid(LUID luid) {
+    IDXGIFactory1* f = dxgi_factory();
+    if (!f) return nullptr;
+    IDXGIAdapter1* a = nullptr;
+    for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
+        DXGI_ADAPTER_DESC1 d{};
+        a->GetDesc1(&d);
+        if (d.AdapterLuid.LowPart == luid.LowPart && d.AdapterLuid.HighPart == luid.HighPart) {
+            lh::log("dxgi: device GPU is \"%ls\" (%llu MB dedicated video memory)", d.Description,
+                    (unsigned long long)(d.DedicatedVideoMemory >> 20));
+            return a;
+        }
+        a->Release();
+    }
+    return nullptr;
+}
+
+IDXGIAdapter1* adapter_of(void* w) { return data<DxgiAdapterData>(w)->real; }
+
+HRESULT WINAPI Adapter_SetPrivateData(void* s, REFGUID g, UINT n, const void* p) { return adapter_of(s)->SetPrivateData(g, n, p); }
+HRESULT WINAPI Adapter_SetPrivateDataInterface(void* s, REFGUID g, const IUnknown* u) { return adapter_of(s)->SetPrivateDataInterface(g, u); }
+HRESULT WINAPI Adapter_GetPrivateData(void* s, REFGUID g, UINT* n, void* p) { return adapter_of(s)->GetPrivateData(g, n, p); }
+HRESULT WINAPI Adapter_GetParent(void* s, REFIID riid, void** out) { return adapter_of(s)->GetParent(riid, out); }
+HRESULT WINAPI Adapter_GetDesc(void* s, DXGI_ADAPTER_DESC* d) { return adapter_of(s)->GetDesc(d); }
+HRESULT WINAPI Adapter_CheckInterfaceSupport(void* s, REFGUID g, LARGE_INTEGER* v) { return adapter_of(s)->CheckInterfaceSupport(g, v); }
+HRESULT WINAPI Adapter_GetDesc1(void* s, DXGI_ADAPTER_DESC1* d) { return adapter_of(s)->GetDesc1(d); }
+
+HRESULT WINAPI Adapter_EnumOutputs(void* s, UINT index, IDXGIOutput** out) {
+    if (!out) return E_POINTER;
+    HRESULT hr = adapter_of(s)->EnumOutputs(index, out);
+    if (SUCCEEDED(hr) || index != 0) return hr;
+    // No screen on the game's GPU (typical for laptops): use the first output of any adapter.
+    IDXGIFactory1* f = dxgi_factory();
+    IDXGIAdapter1* a = nullptr;
+    for (UINT i = 0; f && f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
+        HRESULT r = a->EnumOutputs(0, out);
+        DXGI_ADAPTER_DESC1 d{};
+        a->GetDesc1(&d);
+        a->Release();
+        if (SUCCEEDED(r)) {
+            lh::log("dxgi: game GPU has no display output; using the screen attached to \"%ls\"", d.Description);
+            return r;
+        }
+    }
+    lh::log("dxgi: no display output found on any adapter");
+    return hr;
+}
+
+HRESULT WINAPI DxgiDevice_GetAdapter(void* s, void** out) {
+    if (!out) return E_POINTER;
+    *out = data<DxgiDeviceData>(s)->adapterWrapper;
+    return *out ? S_OK : DXGI_ERROR_NOT_FOUND;
+}
+HRESULT WINAPI DxgiDevice_GetParent(void* s, REFIID, void** out) { return DxgiDevice_GetAdapter(s, out); }
+
+HRESULT WINAPI Device_QueryInterface(void* self, REFIID riid, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (memcmp(&riid, &kIID_IDXGIDevice, sizeof(IID)) == 0) {
+        static void* dxgiDevice = [](void* dev) -> void* {
+            ID3D12Device* real = data<DeviceData>(dev)->real;
+            IDXGIAdapter1* adapter = real ? adapter_for_luid(real->GetAdapterLuid()) : nullptr;
+            if (!adapter) return nullptr;
+            g_dxgiAdapterVt = lh::probe_vtable_copy();
+            g_dxgiAdapterVt[3] = (void*)&Adapter_SetPrivateData;
+            g_dxgiAdapterVt[4] = (void*)&Adapter_SetPrivateDataInterface;
+            g_dxgiAdapterVt[5] = (void*)&Adapter_GetPrivateData;
+            g_dxgiAdapterVt[6] = (void*)&Adapter_GetParent;
+            g_dxgiAdapterVt[7] = (void*)&Adapter_EnumOutputs;
+            g_dxgiAdapterVt[8] = (void*)&Adapter_GetDesc;
+            g_dxgiAdapterVt[9] = (void*)&Adapter_CheckInterfaceSupport;
+            g_dxgiAdapterVt[10] = (void*)&Adapter_GetDesc1;
+            void* aw = lh::make_probe_object("IDXGIAdapter (Xbox)", g_dxgiAdapterVt, sizeof(DxgiAdapterData));
+            if (!aw) return nullptr;
+            data<DxgiAdapterData>(aw)->real = adapter;
+            g_dxgiDeviceVt = lh::probe_vtable_copy();
+            g_dxgiDeviceVt[6] = (void*)&DxgiDevice_GetParent;
+            g_dxgiDeviceVt[7] = (void*)&DxgiDevice_GetAdapter;
+            void* dw = lh::make_probe_object("IDXGIDevice (Xbox)", g_dxgiDeviceVt, sizeof(DxgiDeviceData));
+            if (dw) data<DxgiDeviceData>(dw)->adapterWrapper = aw;
+            return dw;
+        }(self);
+        *out = dxgiDevice;
+        lh::log("device QueryInterface(IDXGIDevice) -> %s", dxgiDevice ? "Lockhart DXGI device" : "FAILED");
+        return dxgiDevice ? S_OK : E_NOINTERFACE;
+    }
+    auto g = (const uint8_t*)&riid;
+    lh::log("device QueryInterface({%08lX-%04X-%04X-%02X%02X-...}) -> E_NOINTERFACE", *(const unsigned long*)g,
+            *(const unsigned short*)(g + 4), *(const unsigned short*)(g + 6), g[8], g[9]);
+    return E_NOINTERFACE;
+}
+
 ID3D12Device* create_pc_device() {
     typedef HRESULT(WINAPI * CreateFn)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
     auto create = pc_d3d12() ? (CreateFn)GetProcAddress(pc_d3d12(), "D3D12CreateDevice") : nullptr;
@@ -414,6 +536,7 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         g_fenceVt[9] = (void*)&Fence_SetEventOnCompletion;
         g_fenceVt[10] = (void*)&Fence_Signal;
         void** vt = lh::probe_vtable_copy();
+        vt[0] = (void*)&Device_QueryInterface;
         vt[6] = (void*)&Object_SetName;
         vt[8] = (void*)&Device_CreateCommandQueue;
         vt[26] = (void*)&Device_GetCustomHeapProperties;
