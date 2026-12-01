@@ -23,6 +23,10 @@
 //     committing inside a placeholder reservation is handled correctly.
 #include "stub_runtime.h"
 #include "../../common/crashlog.h"
+#include "../../common/xboxpaths.h"
+#include <cerrno>
+#include <cstdio>
+#include <sys/stat.h>
 #include <algorithm>
 #include <map>
 #include <unordered_set>
@@ -514,7 +518,7 @@ static HMODULE WINAPI hook_LoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags
     return realLoadLibraryExW(name, file, flags);
 }
 
-// ---- file access logging: every path the game tries, with the result -------------------
+// ---- file access: Xbox drive paths (G:\ T:\) are translated, and every access is logged ----
 // The first 600 accesses are logged; after that only failures, up to 3000 lines in total.
 static volatile LONG g_fileLogs = 0;
 static void file_log(const char* fn, const wchar_t* wpath, const char* apath, bool ok, DWORD err) {
@@ -526,50 +530,131 @@ static void file_log(const char* fn, const wchar_t* wpath, const char* apath, bo
 
 static HANDLE WINAPI hook_CreateFileW(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp,
                                       DWORD flags, HANDLE tmpl) {
-    HANDLE h = CreateFileW(name, access, share, sa, disp, flags, tmpl);
+    std::wstring m;
+    const wchar_t* p = lh::mapped(name, m);
+    HANDLE h = CreateFileW(p, access, share, sa, disp, flags, tmpl);
     DWORD err = GetLastError();
-    file_log("CreateFileW", name, nullptr, h != INVALID_HANDLE_VALUE, err);
+    file_log("CreateFileW", p, nullptr, h != INVALID_HANDLE_VALUE, err);
     SetLastError(err);
     return h;
 }
 
 static HANDLE WINAPI hook_FindFirstFileW(LPCWSTR name, LPWIN32_FIND_DATAW data) {
-    HANDLE h = FindFirstFileW(name, data);
+    std::wstring m;
+    const wchar_t* p = lh::mapped(name, m);
+    HANDLE h = FindFirstFileW(p, data);
     DWORD err = GetLastError();
-    file_log("FindFirstFileW", name, nullptr, h != INVALID_HANDLE_VALUE, err);
+    file_log("FindFirstFileW", p, nullptr, h != INVALID_HANDLE_VALUE, err);
     SetLastError(err);
     return h;
 }
 
 static DWORD WINAPI hook_GetFileAttributesW(LPCWSTR name) {
-    DWORD a = GetFileAttributesW(name);
+    std::wstring m;
+    const wchar_t* p = lh::mapped(name, m);
+    DWORD a = GetFileAttributesW(p);
     DWORD err = GetLastError();
-    file_log("GetFileAttributesW", name, nullptr, a != INVALID_FILE_ATTRIBUTES, err);
+    file_log("GetFileAttributesW", p, nullptr, a != INVALID_FILE_ATTRIBUTES, err);
     SetLastError(err);
     return a;
 }
 
 static DWORD WINAPI hook_GetFileAttributesA(LPCSTR name) {
-    DWORD a = GetFileAttributesA(name);
+    std::string m;
+    const char* p = lh::mapped_a(name, m);
+    DWORD a = GetFileAttributesA(p);
     DWORD err = GetLastError();
-    file_log("GetFileAttributesA", nullptr, name, a != INVALID_FILE_ATTRIBUTES, err);
+    file_log("GetFileAttributesA", nullptr, p, a != INVALID_FILE_ATTRIBUTES, err);
     SetLastError(err);
     return a;
 }
 
 static BOOL WINAPI hook_GetFileAttributesExW(LPCWSTR name, GET_FILEEX_INFO_LEVELS level, LPVOID info) {
-    BOOL r = GetFileAttributesExW(name, level, info);
+    std::wstring m;
+    const wchar_t* p = lh::mapped(name, m);
+    BOOL r = GetFileAttributesExW(p, level, info);
     DWORD err = GetLastError();
-    file_log("GetFileAttributesExW", name, nullptr, r != FALSE, err);
+    file_log("GetFileAttributesExW", p, nullptr, r != FALSE, err);
     SetLastError(err);
     return r;
 }
 
 static BOOL WINAPI hook_CreateDirectoryW(LPCWSTR name, LPSECURITY_ATTRIBUTES sa) {
-    BOOL r = CreateDirectoryW(name, sa);
+    std::wstring m;
+    const wchar_t* p = lh::mapped(name, m);
+    BOOL r = CreateDirectoryW(p, sa);
     DWORD err = GetLastError();
-    file_log("CreateDirectoryW", name, nullptr, r != FALSE || err == ERROR_ALREADY_EXISTS, err);
+    file_log("CreateDirectoryW", p, nullptr, r != FALSE || err == ERROR_ALREADY_EXISTS, err);
     SetLastError(err);
+    return r;
+}
+
+static BOOL WINAPI hook_RemoveDirectoryW(LPCWSTR name) {
+    std::wstring m;
+    const wchar_t* p = lh::mapped(name, m);
+    BOOL r = RemoveDirectoryW(p);
+    DWORD err = GetLastError();
+    file_log("RemoveDirectoryW", p, nullptr, r != FALSE, err);
+    SetLastError(err);
+    return r;
+}
+
+static BOOL WINAPI hook_DeleteFileW(LPCWSTR name) {
+    std::wstring m;
+    const wchar_t* p = lh::mapped(name, m);
+    BOOL r = DeleteFileW(p);
+    DWORD err = GetLastError();
+    file_log("DeleteFileW", p, nullptr, r != FALSE, err);
+    SetLastError(err);
+    return r;
+}
+
+static BOOL WINAPI hook_SetFileAttributesW(LPCWSTR name, DWORD attrs) {
+    std::wstring m;
+    const wchar_t* p = lh::mapped(name, m);
+    BOOL r = SetFileAttributesW(p, attrs);
+    DWORD err = GetLastError();
+    file_log("SetFileAttributesW", p, nullptr, r != FALSE, err);
+    SetLastError(err);
+    return r;
+}
+
+static BOOL WINAPI hook_MoveFileExW(LPCWSTR from, LPCWSTR to, DWORD flags) {
+    std::wstring m1, m2;
+    const wchar_t* a = lh::mapped(from, m1);
+    const wchar_t* b = lh::mapped(to, m2);
+    BOOL r = MoveFileExW(a, b, flags);
+    DWORD err = GetLastError();
+    file_log("MoveFileExW", a, nullptr, r != FALSE, err);
+    SetLastError(err);
+    return r;
+}
+
+static BOOL WINAPI hook_GetDiskFreeSpaceExW(LPCWSTR dir, PULARGE_INTEGER avail, PULARGE_INTEGER total,
+                                            PULARGE_INTEGER totalFree) {
+    std::wstring m;
+    const wchar_t* p = lh::mapped(dir, m);
+    BOOL r = GetDiskFreeSpaceExW(p, avail, total, totalFree);
+    DWORD err = GetLastError();
+    file_log("GetDiskFreeSpaceExW", p, nullptr, r != FALSE, err);
+    SetLastError(err);
+    return r;
+}
+
+// C runtime file functions the game imports from api-ms-win-crt-filesystem.
+static int __cdecl hook_wstat64(const wchar_t* name, struct _stat64* st) {
+    std::wstring m;
+    const wchar_t* p = lh::mapped(name, m);
+    int r = _wstat64(p, st);
+    file_log("_wstat64", p, nullptr, r == 0, (DWORD)errno);
+    return r;
+}
+
+static int __cdecl hook_remove(const char* name) {
+    std::string m;
+    const char* p = lh::mapped_a(name, m);
+    int r = remove(p);
+    file_log("remove", nullptr, p, r == 0, (DWORD)errno);
     return r;
 }
 
@@ -586,6 +671,13 @@ static void patch_game_imports() {
         {"GetFileAttributesA", (void*)hook_GetFileAttributesA},
         {"GetFileAttributesExW", (void*)hook_GetFileAttributesExW},
         {"CreateDirectoryW", (void*)hook_CreateDirectoryW},
+        {"RemoveDirectoryW", (void*)hook_RemoveDirectoryW},
+        {"DeleteFileW", (void*)hook_DeleteFileW},
+        {"SetFileAttributesW", (void*)hook_SetFileAttributesW},
+        {"MoveFileExW", (void*)hook_MoveFileExW},
+        {"GetDiskFreeSpaceExW", (void*)hook_GetDiskFreeSpaceExW},
+        {"_wstat64", (void*)hook_wstat64},
+        {"remove", (void*)hook_remove},
     };
     auto mod = (uint8_t*)GetModuleHandleW(nullptr);
     auto dos = (IMAGE_DOS_HEADER*)mod;
@@ -595,7 +687,9 @@ static void patch_game_imports() {
     int patched = 0;
     for (auto d = (IMAGE_IMPORT_DESCRIPTOR*)(mod + dir.VirtualAddress); d->Name; d++) {
         const char* dll = (const char*)(mod + d->Name);
-        if (_strnicmp(dll, "api-ms-win-core-", 16) != 0 && _stricmp(dll, "kernel32.dll") != 0) continue;
+        if (_strnicmp(dll, "api-ms-win-core-", 16) != 0 && _stricmp(dll, "kernel32.dll") != 0 &&
+            _stricmp(dll, "api-ms-win-crt-filesystem-l1-1-0.dll") != 0)
+            continue;
         auto names = (IMAGE_THUNK_DATA64*)(mod + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
         auto iat = (IMAGE_THUNK_DATA64*)(mod + d->FirstThunk);
         for (; names->u1.AddressOfData; names++, iat++) {
