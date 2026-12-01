@@ -12,7 +12,12 @@ constexpr int kSlots = 512;
 
 struct ProbeObject {
     void** vtbl;
-    uint8_t inline_state[0x200];  // room for inline ref counts / private data the game may touch
+    // Zeroed room for the state the game's inlined code reads and writes in console objects.
+    // Command lists are the largest: the title keeps root-argument headers and a pipeline
+    // shadow there and writes as far as +0x564 (VIctory crates/victory-gpu/src/list.rs `List`
+    // reserves to about +0x960); the put pointers at +0x18 must stay zero so every inline fast
+    // path fails and the call comes to us.
+    uint8_t inline_state[0xC00];
     const char* name;
     const ProbeRule* rules;
     int rule_count;

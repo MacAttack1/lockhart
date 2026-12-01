@@ -245,6 +245,19 @@ HRESULT wrap(const char* name, void** vt, IUnknown* real, void** out) {
     return S_OK;
 }
 
+// Command allocator (Xbox): #8 Reset as on PC; #9 sets an allocation callback (VIctory
+// list.rs ALLOCATOR_FUNCTIONS: ignored, S_OK).
+HRESULT WINAPI Allocator_Reset(void* self) {
+    auto a = (ID3D12CommandAllocator*)real_of(self);
+    HRESULT hr = a ? a->Reset() : S_OK;
+    if (FAILED(hr)) {
+        static volatile LONG n = 0;
+        if (InterlockedIncrement(&n) <= 8) lh::log("allocator #8 Reset -> 0x%08lX (lists still in flight?)", (unsigned long)hr);
+    }
+    return S_OK;
+}
+HRESULT WINAPI Allocator_SetCallback(void*, void*, void*) { return S_OK; }
+
 // device #9 CreateCommandAllocator(type, riid, &allocator) - same as PC (game+0x2478b2d)
 HRESULT WINAPI Device_CreateCommandAllocator(void* self, D3D12_COMMAND_LIST_TYPE type, REFIID, void** out) {
     if (!out) return E_POINTER;
@@ -1938,6 +1951,8 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         g_queueVt[10] = (void*)&Queue_ExecuteCommandLists;
         g_allocVt = lh::probe_vtable_copy();
         g_allocVt[6] = (void*)&Object_SetName;
+        g_allocVt[8] = (void*)&Allocator_Reset;
+        g_allocVt[9] = (void*)&Allocator_SetCallback;
         g_sigVt = lh::probe_vtable_copy();
         g_sigVt[6] = (void*)&Object_SetName;
         g_listVt = lh::probe_vtable_copy();
