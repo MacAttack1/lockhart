@@ -34,6 +34,7 @@ inline void* g_loadTramp = nullptr;
 inline void* g_readTramp = nullptr;
 inline thread_local int t_inLoad = 0;
 inline void* g_blobTramp = nullptr;
+inline void* g_stageTramp[5] = {};
 // TLS slot that is non-zero while the game reads a shader's bytes lazily (game+0x86f8e0); other
 // DLLs (DirectStorage) find the slot number in the LH_PROBE_TLS environment variable.
 inline DWORD g_lazyTls = TLS_OUT_OF_INDEXES;
@@ -219,6 +220,32 @@ inline void* blob_hook(void* out, void* shader, void* out2, unsigned char varian
     return r;
 }
 
+// Effect stage loaders (game+0x247f590 compute, 0x247d710, 0x247e850, 0x247dfb0, 0x247ef00,
+// 0x247cfb0): (stream, file bytes in memory, blob size, flag, flag2) -> shader object. Show
+// where each shader's bytecode pointer (+0x8) ends up.
+typedef void* (*StageFn)(void*, void*, unsigned, unsigned char, unsigned char, void*);
+template <int I>
+inline void* stage_hook(void* stream, void* base, unsigned size, unsigned char flag, unsigned char flag2, void* a6) {
+    static const char* names[] = {"0x247d710", "0x247e850", "0x247dfb0", "0x247ef00", "0x247cfb0"};
+    const uint64_t st = (uint64_t)stream;
+    const uint32_t cursor = (uint32_t)(read_u64(st + 0x20) & 0xffffffff);
+    void* r = ((StageFn)g_stageTramp[I])(stream, base, size, flag, flag2, a6);
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 30) {
+        const uint64_t sh = (uint64_t)r, code = read_u64(sh + 8);
+        uint32_t head = 0;
+        SIZE_T got = 0;
+        if (code) ReadProcessMemory(GetCurrentProcess(), (const void*)code, &head, 4, &got);
+        log("probe: stage loader %s(cursor +0x%x, memory %p, size %u, flags %u/%u) -> shader %016llx: hash %016llx, "
+            "bytecode %016llx (starts %08x), size %u, device %016llx handle %016llx position 0x%llx",
+            names[I], cursor, base, size, flag, flag2, (unsigned long long)sh, (unsigned long long)read_u64(sh + 0x18),
+            (unsigned long long)code, head, (unsigned)(read_u64(sh + 0x20) & 0xffffffff),
+            (unsigned long long)read_u64(sh + 0x38), (unsigned long long)read_u64(sh + 0x30),
+            (unsigned long long)read_u64(sh + 0x40));
+    }
+    return r;
+}
+
 // Hook the function at rva whose first `len` bytes must equal `expect` (whole instructions,
 // position independent). Returns the trampoline (call it to run the original) or null.
 inline void* hook(uint8_t*& sp, uint32_t rva, const uint8_t* expect, size_t len, void* wrapper, const char* name) {
@@ -283,6 +310,12 @@ inline void install_game_probes() {
     // push r15; push r14; push rsi; push rdi; push rbp
     static const uint8_t blob[] = {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55};
     g_blobTramp = hook(sp, 0x086f8e0, blob, sizeof(blob), (void*)&blob_hook, "shader bytes");
+    {
+        static const uint32_t rvas[] = {0x247d710, 0x247e850, 0x247dfb0, 0x247ef00, 0x247cfb0};
+        void* wrappers[] = {(void*)&stage_hook<0>, (void*)&stage_hook<1>, (void*)&stage_hook<2>, (void*)&stage_hook<3>,
+                            (void*)&stage_hook<4>};
+        for (int i = 0; i < 5; i++) g_stageTramp[i] = hook(sp, rvas[i], build, sizeof(build), wrappers[i], "stage loader");
+    }
     // push rsi; push rdi; push rbp; push rbx; sub rsp, 0x28
     static const uint8_t rd[] = {0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28};
     g_readTramp = hook(sp, 0x51d2260, rd, sizeof(rd), (void*)&read_hook, "stream read");
