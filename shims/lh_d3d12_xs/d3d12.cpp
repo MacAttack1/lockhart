@@ -17,6 +17,7 @@
 #include "vsh.h"
 #include <d3d12.h>
 #include <dxgi1_2.h>
+#include <dxgi1_4.h>
 #include <algorithm>
 #include <map>
 #include <string>
@@ -311,13 +312,25 @@ HRESULT WINAPI Queue_CopyPageMappings(void*, UINT count, const void*, uint64_t, 
     if (InterlockedIncrement(&n) <= 4) lh::log("queue #31 CopyPageMappingsBatchX(%u batches) - not applied yet", count);
     return S_OK;
 }
-// #32 PresentX(planes, plane parameters, parameters): the frame is finished.
-// shortcut: nothing is shown yet (no draws are executed); counted.
+// #32 PresentX(planes, plane parameters, parameters): the frame is finished. Plane 0's first
+// resource is copied to the game's window (present.h). Only what the PC GPU has drawn into it
+// shows: the game's draws are not executed yet, so for now that is an empty frame.
 volatile LONG64 g_presents = 0;
-HRESULT WINAPI Queue_PresentX(void*, UINT planes, const void*, const void*) {
+void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd, void* xboxResource);
+HRESULT WINAPI Queue_PresentX(void* self, UINT planes, const void* params, const void*) {
     LONG64 k = InterlockedIncrement64(&g_presents);
     report_removed("PresentX");  // cheap when the device is fine
-    if (k == 1 || k == 60 || k == 600 || k % 3600 == 0) lh::log("queue #32 PresentX #%lld (%u planes) - not shown yet", (long long)k, planes);
+    if (k == 1 || k == 60 || k == 600 || k % 3600 == 0) lh::log("queue #32 PresentX #%lld (%u planes)", (long long)k, planes);
+    // Plane 0 = { UINT64 token; UINT count; ID3D12Resource* const* resources; ... }
+    struct Plane { uint64_t token; uint32_t count; void* const* resources; };
+    void* frame = nullptr;
+    __try {
+        auto pl = (const Plane*)params;
+        if (planes && pl && pl->count && pl->resources) frame = pl->resources[0];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        frame = nullptr;
+    }
+    if (frame) present_frame(data<QueueData>(self)->real, data<QueueData>(self)->desc, frame);
     return S_OK;
 }
 // #34 Signal2X(fence, value, bottom-of-pipe sync, top-of-pipe sync)
@@ -1239,6 +1252,7 @@ ID3D12Resource* res_real(void* w) {
     }
     return res_of(w)->real;
 }
+#include "present.h"
 void log_view(const char* what, void* res, const void* desc, size_t descSize, uint64_t dest) {
     static volatile LONG n = 0;
     if (InterlockedIncrement(&n) > 40) return;
