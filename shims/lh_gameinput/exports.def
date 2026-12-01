@@ -1,0 +1,3 @@
+LIBRARY "GameInput.dll"
+EXPORTS
+    lh_GameInputCreate @1 NONAME

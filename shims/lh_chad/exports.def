@@ -1,0 +1,7 @@
+LIBRARY "chad.dll"
+EXPORTS
+    XDspActivate=lh_stub_0
+    XDspConnectWithMaximumStreamLimit=lh_stub_1
+    XDspDeactivate=lh_stub_2
+    XDspDisconnect=lh_stub_3
+    XDspSubmitCommand=lh_stub_4

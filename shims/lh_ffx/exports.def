@@ -1,0 +1,6 @@
+LIBRARY "amd_fidelityfx_loader_xbox.dll"
+EXPORTS
+    ffxCreateContext=lh_stub_0
+    ffxDestroyContext=lh_stub_1
+    ffxDispatch=lh_stub_2
+    ffxQuery=lh_stub_3

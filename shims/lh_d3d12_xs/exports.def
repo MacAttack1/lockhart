@@ -1,0 +1,5 @@
+LIBRARY "d3d12_xs.dll"
+EXPORTS
+    D3D12ConfigureVirtualMemoryX=lh_stub_0
+    D3D12SerializeVersionedRootSignature=lh_stub_1
+    D3D12XboxCreateDevice=lh_stub_2
