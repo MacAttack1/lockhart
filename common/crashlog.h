@@ -138,6 +138,46 @@ inline const char* exception_name(DWORD code) {
     }
 }
 
+// Hex dump of memory that may not be readable (read through the kernel, never faults).
+inline void dump_memory(const char* label, uint64_t at, size_t n) {
+    uint8_t buf[512];
+    if (n > sizeof(buf)) n = sizeof(buf);
+    SIZE_T got = 0;
+    if (!at || !ReadProcessMemory(GetCurrentProcess(), (const void*)at, buf, n, &got) || got == 0) {
+        log("  %s @%016llx: not readable", label, (unsigned long long)at);
+        return;
+    }
+    for (size_t o = 0; o < got; o += 32) {
+        char hex[100];
+        size_t k = 0;
+        for (size_t i = o; i < o + 32 && i < got; i++) k += snprintf(hex + k, sizeof(hex) - k, "%02x", buf[i]);
+        log("  %s +0x%03zx: %s", label, o, hex);
+    }
+}
+inline uint64_t read_u64(uint64_t at) {
+    uint64_t v = 0;
+    SIZE_T got = 0;
+    return at && ReadProcessMemory(GetCurrentProcess(), (const void*)at, &v, 8, &got) && got == 8 ? v : 0;
+}
+// Extra state for crash sites under investigation (game 1.0.2.1 addresses).
+inline void investigate(const CONTEXT& c) {
+    const uint64_t game = (uint64_t)GetModuleHandleW(nullptr), rip = c.Rip - game;
+    if (rip == 0xb5a5f8) {
+        // A shader program looked up in an effect's table was null. Show the "rage_bink" effect
+        // (global at game+0x9dd6ef0): technique->program map at +0xc68, programs at +0xc78.
+        log("  investigating: effect program lookup (argument struct at rsi)");
+        dump_memory("arg", c.Rsi, 0x20);
+        const uint64_t g = read_u64(game + 0x9dd6ef0);
+        log("  rage_bink effect object %016llx", (unsigned long long)g);
+        if (g) {
+            dump_memory("effect", g + 0xc40, 0xc0);
+            dump_memory("effect[+0xc68] map", read_u64(g + 0xc68), 0x40);
+            dump_memory("effect[+0xc78] programs", read_u64(g + 0xc78), 0x80);
+            dump_memory("effect[+0xc80] techniques", read_u64(g + 0xc80), 0x40);
+        }
+    }
+}
+
 inline LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* ep) {
     static volatile LONG serious = 0, cpp = 0, dumped = 0;
     static thread_local bool inside = false;
@@ -166,6 +206,7 @@ inline LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* ep) {
         log("  rax=%016llx rbx=%016llx rcx=%016llx rdx=%016llx", c.Rax, c.Rbx, c.Rcx, c.Rdx);
         log("  rsi=%016llx rdi=%016llx r8 =%016llx r9 =%016llx", c.Rsi, c.Rdi, c.R8, c.R9);
         log("  rsp=%016llx rbp=%016llx", c.Rsp, c.Rbp);
+        investigate(c);
     }
     log("  stack:");
     log_stack(*ep->ContextRecord);
