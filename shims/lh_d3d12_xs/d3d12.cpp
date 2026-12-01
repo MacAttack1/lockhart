@@ -976,7 +976,7 @@ D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Device_GetResourceAllocationInfo(D3D12_RE
 // Both become a plain PC committed resource. Buffers keep their real GPU address, which is also
 // entered in the address table so views and commands that use it translate to itself.
 HRESULT make_committed(void* self, const D3D12_HEAP_PROPERTIES* props, UINT heapFlags, const D3D12_RESOURCE_DESC* desc,
-                       const D3D12_CLEAR_VALUE* clear, void** out, const char* who) {
+                       const D3D12_CLEAR_VALUE* clear, void** out, const char* who, bool accountInGameMemory) {
     if (!out || !props || !desc) return E_POINTER;
     *out = nullptr;
     ID3D12Device* dev = data<DeviceData>(self)->real;
@@ -1006,6 +1006,19 @@ HRESULT make_committed(void* self, const D3D12_HEAP_PROPERTIES* props, UINT heap
                 (unsigned)desc->DepthOrArraySize, (unsigned)desc->MipLevels, (int)desc->Format, (unsigned)desc->Flags,
                 (unsigned long)hr);
     if (FAILED(hr)) return hr;
+    if (accountInGameMemory) {
+        // On Xbox the runtime allocates a committed resource's memory with XMemAlloc, through the
+        // game's allocation hooks. The game relies on that: while creating its render targets it
+        // installs a hook (game+0x1456a2a60) that carves GPU allocations (attributes with
+        // (a & 0xC000) == 0x8000) out of a 64 MB arena, then asserts the targets used all but
+        // 2 MB of it (game+0x247af25). The PC resource lives in video memory, but the same
+        // allocation is made through the hooks so the game's bookkeeping matches.
+        typedef void*(WINAPI * XMemAllocFn)(SIZE_T, ULONGLONG);
+        static auto xalloc = (XMemAllocFn)GetProcAddress(GetModuleHandleW(L"xmem.dll"), "XMemAlloc");
+        D3D12_RESOURCE_ALLOCATION_INFO info = dev->GetResourceAllocationInfo(0, 1, &rd);
+        void* mem = xalloc ? xalloc((SIZE_T)info.SizeInBytes, 0x8000) : nullptr;
+        lh::log("  accounted %llu bytes of game GPU memory at %p (as the Xbox runtime does)", info.SizeInBytes, mem);
+    }
     void* obj = lh::make_probe_object("ID3D12Resource (Xbox)", g_resourceVt, sizeof(ResourceData));
     if (!obj) {
         r->Release();
@@ -1027,12 +1040,12 @@ HRESULT make_committed(void* self, const D3D12_HEAP_PROPERTIES* props, UINT heap
 HRESULT WINAPI Device_CreateCommittedResource(void* self, const D3D12_HEAP_PROPERTIES* props, UINT flags,
                                               const D3D12_RESOURCE_DESC* desc, UINT, const D3D12_CLEAR_VALUE* clear,
                                               REFIID, void** out) {
-    return make_committed(self, props, flags, desc, clear, out, "#27");
+    return make_committed(self, props, flags, desc, clear, out, "#27", false);
 }
 HRESULT WINAPI Device_CreateCommittedResource3X(void* self, const D3D12_HEAP_PROPERTIES* props, UINT flags,
                                                 const D3D12_RESOURCE_DESC* desc, UINT, const D3D12_CLEAR_VALUE* clear,
                                                 void*, UINT, const void*, REFIID, void** out) {
-    return make_committed(self, props, flags, desc, clear, out, "#127");
+    return make_committed(self, props, flags, desc, clear, out, "#127", true);
 }
 
 // device #4 SetPrivateData(guid, size, data) - PC; forwarded.
