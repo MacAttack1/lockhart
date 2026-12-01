@@ -109,8 +109,10 @@ struct FenceData {
 struct UnknownData {  // allocators, command signatures: just hold the real object
     IUnknown* real;
 };
+struct ListState;
 struct ListData {
     ID3D12GraphicsCommandList* real;
+    ListState* state;  // command_list.h, made on first use
 };
 
 template <class T> T* data(void* self) { return (T*)lh::probe_data(self); }
@@ -145,8 +147,11 @@ HRESULT WINAPI Queue_Signal(void* self, void* fence, UINT64 value) {
 HRESULT WINAPI Queue_Wait(void* self, void* fence, UINT64 value) {
     return data<QueueData>(self)->real->Wait(fence_of(fence), value);
 }
+volatile LONG64 g_queueTsFreq = 0;
 HRESULT WINAPI Queue_GetTimestampFrequency(void* self, UINT64* freq) {
-    return data<QueueData>(self)->real->GetTimestampFrequency(freq);
+    HRESULT hr = data<QueueData>(self)->real->GetTimestampFrequency(freq);
+    if (SUCCEEDED(hr) && freq) InterlockedExchange64(&g_queueTsFreq, (LONG64)*freq);
+    return hr;
 }
 
 HRESULT WINAPI Device_CreateFence(void* self, UINT64 initial, D3D12_FENCE_FLAGS flags, REFIID, void** out) {
@@ -289,21 +294,24 @@ HRESULT WINAPI Device_CreateCommandListX(void* self, const uint32_t* desc, void*
     return wrap<ListData>("ID3D12GraphicsCommandList (Xbox)", g_listVt, list, out);
 }
 
-// command list #9 Close, #10 Reset(allocator, pso) - same as PC
-HRESULT WINAPI List_Close(void* self) { return data<ListData>(self)->real->Close(); }
-HRESULT WINAPI List_Reset(void* self, void* allocator, void* pso) {
-    if (pso) lh::log("command list Reset with a pipeline state (ignored for now)");
-    return data<ListData>(self)->real->Reset((ID3D12CommandAllocator*)real_of(allocator), nullptr);
+#include "command_list.h"
+
+// SEH-guarded memory access for deferred list operations (game addresses).
+bool safe_write(uint64_t dst, const void* src, size_t n) {
+    __try {
+        memcpy((void*)dst, src, n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
-// command list #131/#132: Xbox-only, called with what look like raw AMD register writes
-// (e.g. 0xC3C0 = 0x80020000 with a mask). PC drivers own the GPU registers: accepted and ignored.
-void WINAPI List_XboxRegister131(void*, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
-    static volatile LONG n = 0;
-    if (InterlockedIncrement(&n) <= 8) lh::log("command list #131(0x%llx, 0x%llx, 0x%llx, 0x%llx) ignored", a, b, c, d);
-}
-void WINAPI List_XboxRegister132(void*, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
-    static volatile LONG n = 0;
-    if (InterlockedIncrement(&n) <= 8) lh::log("command list #132(0x%llx, 0x%llx, 0x%llx, 0x%llx) ignored", a, b, c, d);
+bool safe_copy(uint64_t dst, uint64_t src, size_t n) {
+    __try {
+        memmove((void*)dst, (const void*)src, n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 // queue #10 ExecuteCommandLists(count, lists) - unwrap to the real PC lists
@@ -312,6 +320,8 @@ void WINAPI Queue_ExecuteCommandLists(void* self, UINT count, void* const* lists
     UINT n = count < 64 ? count : 64;
     for (UINT i = 0; i < n; i++) real[i] = (ID3D12CommandList*)real_of(lists[i]);
     data<QueueData>(self)->real->ExecuteCommandLists(n, real);
+    // The lists' bottom-of-pipe writes and memory copies, in order (command_list.h).
+    for (UINT i = 0; i < n; i++) run_deferred(lists[i]);
 }
 
 // Frame pacing (Xbox-only, set up by the function at game+0x247ab10). The game turns the display
@@ -1957,10 +1967,7 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         g_sigVt[6] = (void*)&Object_SetName;
         g_listVt = lh::probe_vtable_copy();
         g_listVt[6] = (void*)&Object_SetName;
-        g_listVt[9] = (void*)&List_Close;
-        g_listVt[10] = (void*)&List_Reset;
-        g_listVt[131] = (void*)&List_XboxRegister131;
-        g_listVt[132] = (void*)&List_XboxRegister132;
+        install_list_methods(g_listVt);  // command_list.h
         g_fenceVt = lh::probe_vtable_copy();
         g_fenceVt[6] = (void*)&Object_SetName;
         g_fenceVt[8] = (void*)&Fence_GetCompletedValue;
