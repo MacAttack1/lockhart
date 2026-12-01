@@ -507,6 +507,7 @@ struct ResourceData {
     ID3D12Resource* real;
     uint64_t xboxAddress;  // what the game believes is the resource's GPU address
     D3D12_RESOURCE_DESC desc;
+    bool committed;        // PC-owned memory (Map goes to the real resource)
 };
 void** g_resourceVt;
 SRWLOCK g_heapLock = SRWLOCK_INIT;
@@ -574,12 +575,15 @@ ID3D12Heap* heap_for_section(ID3D12Device* dev, HANDLE section) {
 }
 
 ResourceData* res_of(void* w) { return data<ResourceData>(w); }
-HRESULT WINAPI Resource_Map(void* self, UINT, const D3D12_RANGE*, void** out) {
+HRESULT WINAPI Resource_Map(void* self, UINT sub, const D3D12_RANGE* range, void** out) {
+    if (res_of(self)->committed) return res_of(self)->real->Map(sub, range, out);
     // The game's own view of the memory is the resource: hand back its address.
     if (out) *out = (void*)res_of(self)->xboxAddress;
     return S_OK;
 }
-void WINAPI Resource_Unmap(void*, UINT, const D3D12_RANGE*) {}
+void WINAPI Resource_Unmap(void* self, UINT sub, const D3D12_RANGE* range) {
+    if (res_of(self)->committed) res_of(self)->real->Unmap(sub, range);
+}
 D3D12_RESOURCE_DESC* WINAPI Resource_GetDesc(D3D12_RESOURCE_DESC* ret, void* self) {  // struct return, Xbox-style
     *ret = res_of(self)->desc;
     return ret;
@@ -962,6 +966,91 @@ D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Device_GetResourceAllocationInfo(D3D12_RE
     return ret;
 }
 
+// ------------------------------------------------------------------ committed resources
+// device #27 CreateCommittedResource(heapProps, heapFlags, desc, state, clear, riid, &res) - PC
+//   signature (game+0x142481b91: readback buffers for queries, state COPY_DEST).
+// device #127 (Xbox): the 10-argument CreateCommittedResource3 shape - (heapProps, heapFlags,
+//   desc, initialLayout, clear, protectedSession, numCastableFormats, castableFormats, riid,
+//   &res) - used for the 3840x2160 RGBA8 display surface with HEAP_FLAG_ALLOW_DISPLAY
+//   (game+0x193e150). The desc is a D3D12_RESOURCE_DESC1; its first part is D3D12_RESOURCE_DESC.
+// Both become a plain PC committed resource. Buffers keep their real GPU address, which is also
+// entered in the address table so views and commands that use it translate to itself.
+HRESULT make_committed(void* self, const D3D12_HEAP_PROPERTIES* props, UINT heapFlags, const D3D12_RESOURCE_DESC* desc,
+                       const D3D12_CLEAR_VALUE* clear, void** out, const char* who) {
+    if (!out || !props || !desc) return E_POINTER;
+    *out = nullptr;
+    ID3D12Device* dev = data<DeviceData>(self)->real;
+    D3D12_HEAP_PROPERTIES hp = *props;
+    hp.CreationNodeMask = hp.VisibleNodeMask = 0;
+    D3D12_RESOURCE_DESC rd = *desc;
+    rd.Flags = (D3D12_RESOURCE_FLAGS)(rd.Flags & 0x7F);
+    if (rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && (int)rd.Layout > 3) rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    const bool rtds = (rd.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    // Heaps that need a fixed starting state on PC.
+    D3D12_RESOURCE_STATES state = hp.Type == D3D12_HEAP_TYPE_UPLOAD     ? D3D12_RESOURCE_STATE_GENERIC_READ
+                                : hp.Type == D3D12_HEAP_TYPE_READBACK   ? D3D12_RESOURCE_STATE_COPY_DEST
+                                                                        : D3D12_RESOURCE_STATE_COMMON;
+    UINT flags = heapFlags & ~0x8u;  // ALLOW_DISPLAY: Lockhart presents through its own swap chain
+    ID3D12Resource* r = nullptr;
+    HRESULT hr = dev->CreateCommittedResource(&hp, (D3D12_HEAP_FLAGS)flags, &rd, state, rtds ? clear : nullptr,
+                                              __uuidof(ID3D12Resource), (void**)&r);
+    if (FAILED(hr) && rd.Alignment) {
+        rd.Alignment = 0;
+        hr = dev->CreateCommittedResource(&hp, (D3D12_HEAP_FLAGS)flags, &rd, state, rtds ? clear : nullptr,
+                                          __uuidof(ID3D12Resource), (void**)&r);
+    }
+    static volatile LONG logs = 0;
+    if (InterlockedIncrement(&logs) <= 40 || FAILED(hr))
+        lh::log("device %s committed resource (heap type %d, heap flags 0x%x, dim %d, %llux%ux%u, mips %u, format %d, flags 0x%x) -> 0x%08lX",
+                who, (int)props->Type, heapFlags, (int)desc->Dimension, desc->Width, desc->Height,
+                (unsigned)desc->DepthOrArraySize, (unsigned)desc->MipLevels, (int)desc->Format, (unsigned)desc->Flags,
+                (unsigned long)hr);
+    if (FAILED(hr)) return hr;
+    void* obj = lh::make_probe_object("ID3D12Resource (Xbox)", g_resourceVt, sizeof(ResourceData));
+    if (!obj) {
+        r->Release();
+        return E_OUTOFMEMORY;
+    }
+    ResourceData* d = data<ResourceData>(obj);
+    d->real = r;
+    d->desc = *desc;
+    d->committed = true;
+    d->xboxAddress = rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? r->GetGPUVirtualAddress() : 0;
+    if (d->xboxAddress) {
+        AcquireSRWLockExclusive(&g_gpuLock);
+        g_gpuRanges[d->xboxAddress] = GpuRange{rd.Width, d->xboxAddress, r};
+        ReleaseSRWLockExclusive(&g_gpuLock);
+    }
+    *out = obj;
+    return S_OK;
+}
+HRESULT WINAPI Device_CreateCommittedResource(void* self, const D3D12_HEAP_PROPERTIES* props, UINT flags,
+                                              const D3D12_RESOURCE_DESC* desc, UINT, const D3D12_CLEAR_VALUE* clear,
+                                              REFIID, void** out) {
+    return make_committed(self, props, flags, desc, clear, out, "#27");
+}
+HRESULT WINAPI Device_CreateCommittedResource3X(void* self, const D3D12_HEAP_PROPERTIES* props, UINT flags,
+                                                const D3D12_RESOURCE_DESC* desc, UINT, const D3D12_CLEAR_VALUE* clear,
+                                                void*, UINT, const void*, REFIID, void** out) {
+    return make_committed(self, props, flags, desc, clear, out, "#127");
+}
+
+// device #4 SetPrivateData(guid, size, data) - PC; forwarded.
+HRESULT WINAPI Device_SetPrivateData(void* self, REFGUID g, UINT n, const void* p) {
+    return data<DeviceData>(self)->real->SetPrivateData(g, n, p);
+}
+
+// Xbox-only device methods found by scanning the game's call sites, whose results the game does
+// not depend on (driver-version gated settings at game+0x142478698, GPU crash/hang callback
+// registration at game+0x1424745cf, ...). They return S_OK and are logged once each.
+template <int Slot>
+uint64_t WINAPI Device_Ignored(void*, uint64_t a, uint64_t b, uint64_t c) {
+    static volatile LONG once = 0;
+    if (InterlockedExchange(&once, 1) == 0)
+        lh::log("device #%d (Xbox-only, no PC equivalent) args(0x%llx, 0x%llx, 0x%llx) -> S_OK, ignored", Slot, a, b, c);
+    return 0;
+}
+
 // device #16 CreateRootSignature(nodeMask, blob, size, riid, &root). The blob comes from the
 // game's compiled shaders; PC accepts standard serialized root signatures. Logged either way.
 HRESULT WINAPI Device_CreateRootSignature(void* self, UINT, const void* blob, SIZE_T size, REFIID, void** out) {
@@ -1062,6 +1151,13 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         vt[24] = (void*)&Device_CopyDescriptorsSimple;
         vt[70] = (void*)&Device_CreateShaderResourceViewAtAddress;
         vt[25] = (void*)&Device_GetResourceAllocationInfo;
+        vt[4] = (void*)&Device_SetPrivateData;
+        vt[27] = (void*)&Device_CreateCommittedResource;
+        vt[127] = (void*)&Device_CreateCommittedResource3X;
+        vt[49] = (void*)&Device_Ignored<49>;   // (0x11f, 1) setting, only on new enough drivers
+        vt[50] = (void*)&Device_Ignored<50>;   // registers GPU fault callbacks
+        vt[119] = (void*)&Device_Ignored<119>; // called from inside those callbacks
+        vt[132] = (void*)&Device_Ignored<132>; // (3), right after #50
         g_heapVt = lh::probe_vtable_copy();
         g_heapVt[6] = (void*)&Object_SetName;
         g_heapVt[8] = (void*)&Heap_GetDesc;
