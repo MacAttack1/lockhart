@@ -682,6 +682,21 @@ HRESULT WINAPI Device_CreateDescriptorHeap(void* self, const XboxHeapDesc* x, RE
                                                                                 : D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
     ID3D12DescriptorHeap* h = nullptr;
     HRESULT hr = dev->CreateDescriptorHeap(&pc, __uuidof(ID3D12DescriptorHeap), (void**)&h);
+    if (FAILED(hr) && (pc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)) {
+        // The game's main heap (game+0x5cabb00) spans its whole descriptor memory - millions of
+        // descriptors - but PC GPUs cap shader-visible heaps (D3D12 resource binding tier 3:
+        // 1,000,000 CBV/SRV/UAV; 2048 samplers). Use the largest heap the GPU accepts; handles
+        // past its end are reported when the game first uses one.
+        const UINT caps[] = {1000000, 500000, 262144, 2048};
+        for (UINT cap : caps) {
+            if (cap >= pc.NumDescriptors) continue;
+            pc.NumDescriptors = cap;
+            hr = dev->CreateDescriptorHeap(&pc, __uuidof(ID3D12DescriptorHeap), (void**)&h);
+            lh::log("device #14: %u descriptors refused by the GPU, retry with %u -> 0x%08lX", x->NumDescriptors, cap,
+                    (unsigned long)hr);
+            if (SUCCEEDED(hr)) break;
+        }
+    }
     static volatile LONG logs = 0;
     if (InterlockedIncrement(&logs) <= 40 || FAILED(hr))
         lh::log("device #14 CreateDescriptorHeap(type %u, %u descriptors, flags 0x%x, node 0x%x, memory 0x%llx size 0x%llx) -> 0x%08lX",
