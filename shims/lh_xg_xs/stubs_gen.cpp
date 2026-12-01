@@ -3,4 +3,3 @@
 // and stops the game (set LH_CONTINUE=1 to keep going and return 0).
 #include "stub_runtime.h"
 
-LH_STUB(0, "xg_xs.dll", "XGCreateTextureComputer")

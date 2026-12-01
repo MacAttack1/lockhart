@@ -1,4 +1,4 @@
 LIBRARY "xg_xs.dll"
 EXPORTS
-    XGCreateTextureComputer=lh_stub_0
+    XGCreateTextureComputer=lh_XGCreateTextureComputer
     XGSuggestSwizzleMode=lh_XGSuggestSwizzleMode

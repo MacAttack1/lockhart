@@ -943,6 +943,13 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
 // result pointer comes first, then the device). The game sizes and aligns its own memory with
 // this before placing resources there (#133), so the answer must be the PC one - computed the
 // same way #133 will create the resource (Xbox-only flag bits dropped; buffers cross-adapter).
+ID3D12Device* g_pcDevice;
+UINT subresource_count(const D3D12_RESOURCE_DESC& d) {
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return 1;
+    UINT mips = d.MipLevels ? d.MipLevels : 1;
+    UINT arr = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : (d.DepthOrArraySize ? d.DepthOrArraySize : 1);
+    return mips * arr;
+}
 D3D12_RESOURCE_DESC pc_resource_desc(const D3D12_RESOURCE_DESC& x) {
     D3D12_RESOURCE_DESC pc = x;
     pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags & 0x7F);
@@ -962,6 +969,17 @@ D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Device_GetResourceAllocationInfo(D3D12_RE
     if (info.SizeInBytes == UINT64_MAX) {  // e.g. an Xbox alignment PC can't honour: let PC choose
         for (auto& d : pc) d.Alignment = 0;
         info = dev->GetResourceAllocationInfo(0, n, pc.data());
+    }
+    // Textures: the game fills its texture memory through XG's CopyIntoSubresource, which Lockhart
+    // lays out as PC copyable footprints (linear rows, 256-byte pitch). Make sure the memory the
+    // game reserves is big enough for that layout.
+    if (n == 1 && pc[0].Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && info.SizeInBytes != UINT64_MAX) {
+        UINT64 total = 0;
+        dev->GetCopyableFootprints(&pc[0], 0, subresource_count(pc[0]), 0, nullptr, nullptr, nullptr, &total);
+        if (total > info.SizeInBytes) {
+            UINT64 a = info.Alignment ? info.Alignment : 65536;
+            info.SizeInBytes = (total + a - 1) / a * a;
+        }
     }
     static volatile LONG logs = 0;
     if (InterlockedIncrement(&logs) <= 30 && n)
@@ -1181,6 +1199,39 @@ void describe_shader(const char* stage, const void* code, uint64_t size, bool ve
         memcpy(have, copy.data() + 4, 16);
         dxbc_checksum(copy.data(), (uint32_t)size, want);
     }
+    // PSV0 lists the resources the shader binds: what the root signature has to provide.
+    if (verbose && copy.size() == size) {
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t off, cc, ps;
+            memcpy(&off, copy.data() + 32 + 4 * i, 4);
+            if (off + 8 > size) break;
+            memcpy(&cc, copy.data() + off, 4);
+            memcpy(&ps, copy.data() + off + 4, 4);
+            if (cc != 0x30565350 /* PSV0 */ || off + 8 + ps > size) continue;
+            const uint8_t* q = copy.data() + off + 8;
+            const uint8_t* end = q + ps;
+            uint32_t infoSize, nres, bindSize = 16;
+            memcpy(&infoSize, q, 4);
+            q += 4 + infoSize;
+            if (q + 4 > end) break;
+            memcpy(&nres, q, 4);
+            q += 4;
+            if (nres && q + 4 <= end) {
+                memcpy(&bindSize, q, 4);
+                q += 4;
+            }
+            static const char* kRes[] = {"?", "Sampler", "CBV", "SRV", "SRV(raw)", "SRV(struct)", "UAV", "UAV(raw)",
+                                         "UAV(struct)", "UAV(counter)", "SRV(accel)", "FeedbackTex"};
+            for (uint32_t r = 0; r < nres && r < 32 && q + 16 <= end; r++, q += bindSize) {
+                uint32_t t, sp, lo, hi;
+                memcpy(&t, q, 4);
+                memcpy(&sp, q + 4, 4);
+                memcpy(&lo, q + 8, 4);
+                memcpy(&hi, q + 12, 4);
+                lh::log("      binds %s space %u registers %u..%u", t < 12 ? kRes[t] : "?", sp, lo, hi);
+            }
+        }
+    }
     if (verbose)
         lh::log("    %s: %llu bytes, DXBC parts: %s; digest %s", stage, size, parts,
                 memcmp(have, want, 16) == 0 ? "valid" : (have[0] | have[1] | have[2] | have[3]) ? "DIFFERENT (Xbox-signed?)" : "ZERO (unsigned)");
@@ -1190,7 +1241,7 @@ void dump_info_queue(void* self) {
     ID3D12InfoQueue* q = nullptr;
     if (FAILED(data<DeviceData>(self)->real->QueryInterface(__uuidof(ID3D12InfoQueue), (void**)&q))) return;
     UINT64 n = q->GetNumStoredMessages();
-    for (UINT64 i = 0; i < n && i < 20; i++) {
+    for (UINT64 i = 0; i < n && i < 60; i++) {
         SIZE_T len = 0;
         q->GetMessage(i, nullptr, &len);
         std::vector<uint8_t> buf(len);
@@ -1402,6 +1453,46 @@ HRESULT WINAPI Device_CreatePipelineState(void* self, const D3D12_PIPELINE_STATE
     return S_OK;
 }
 
+// Log a root signature's layout (what it provides to shaders), via the PC deserializer.
+void describe_root_signature(const void* blob, SIZE_T size) {
+    typedef HRESULT(WINAPI * DeserFn)(const void*, SIZE_T, REFIID, void**);
+    static auto deser = (DeserFn)GetProcAddress(pc_d3d12(), "D3D12CreateVersionedRootSignatureDeserializer");
+    ID3D12VersionedRootSignatureDeserializer* d = nullptr;
+    if (!deser || FAILED(deser(blob, size, __uuidof(ID3D12VersionedRootSignatureDeserializer), (void**)&d))) return;
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* v = nullptr;
+    if (SUCCEEDED(d->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &v)) && v) {
+        const D3D12_ROOT_SIGNATURE_DESC1& r = v->Desc_1_1;
+        lh::log("    root signature: %u parameters, %u static samplers, flags 0x%x", r.NumParameters, r.NumStaticSamplers,
+                (unsigned)r.Flags);
+        static const char* kRange[] = {"SRV", "UAV", "CBV", "Sampler"};
+        for (UINT i = 0; i < r.NumParameters; i++) {
+            const D3D12_ROOT_PARAMETER1& p = r.pParameters[i];
+            switch (p.ParameterType) {
+                case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
+                    lh::log("      [%u] table, %u ranges, visibility %d", i, p.DescriptorTable.NumDescriptorRanges,
+                            (int)p.ShaderVisibility);
+                    for (UINT k = 0; k < p.DescriptorTable.NumDescriptorRanges; k++) {
+                        const D3D12_DESCRIPTOR_RANGE1& g = p.DescriptorTable.pDescriptorRanges[k];
+                        lh::log("          %s x%d from register %u space %u (offset %d, flags 0x%x)",
+                                (unsigned)g.RangeType < 4 ? kRange[g.RangeType] : "?", (int)g.NumDescriptors,
+                                g.BaseShaderRegister, g.RegisterSpace, (int)g.OffsetInDescriptorsFromTableStart, (unsigned)g.Flags);
+                    }
+                    break;
+                case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
+                    lh::log("      [%u] %u constants at b%u space %u, visibility %d", i, p.Constants.Num32BitValues,
+                            p.Constants.ShaderRegister, p.Constants.RegisterSpace, (int)p.ShaderVisibility);
+                    break;
+                default:
+                    lh::log("      [%u] root %s at register %u space %u, visibility %d", i,
+                            p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV ? "CBV"
+                            : p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV ? "SRV" : "UAV",
+                            p.Descriptor.ShaderRegister, p.Descriptor.RegisterSpace, (int)p.ShaderVisibility);
+            }
+        }
+    }
+    d->Release();
+}
+
 // device #16 CreateRootSignature(nodeMask, blob, size, riid, &root). The blob comes from the
 // game's compiled shaders; PC accepts standard serialized root signatures. Logged either way.
 HRESULT WINAPI Device_CreateRootSignature(void* self, UINT, const void* blob, SIZE_T size, REFIID, void** out) {
@@ -1418,6 +1509,7 @@ HRESULT WINAPI Device_CreateRootSignature(void* self, UINT, const void* blob, SI
                 size > 0 ? b[0] : 0, size > 1 ? b[1] : 0, size > 2 ? b[2] : 0, size > 3 ? b[3] : 0,
                 size >= 32 && memcmp(b + 4, want, 16) == 0 ? "matches" : "differs", (unsigned long)hr);
     }
+    if (n <= 20) describe_root_signature(blob, size);
     if (FAILED(hr)) return hr;
     return wrap<UnknownData>("ID3D12RootSignature (Xbox)", g_sigVt, rs, out);
 }
@@ -1556,9 +1648,23 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         vt[39] = (void*)&Device_CreateQueryHeap;
         vt[79] = (void*)&Device_ScheduleFrameEventX;
         void* obj = lh::make_probe_object("ID3D12Device (Xbox)", vt, sizeof(DeviceData));
-        if (obj) data<DeviceData>(obj)->real = create_pc_device();
+        if (obj) g_pcDevice = data<DeviceData>(obj)->real = create_pc_device();
         return obj;
     }();
     *device = instance;
     return instance ? S_OK : E_OUTOFMEMORY;
+}
+
+// For xg_xs (texture layout): the linear layout Lockhart uses for an Xbox texture desc - PC
+// copyable footprints of the PC version of the resource.
+LH_EXPORT(lh_LockhartFootprints, "LockhartFootprints")
+extern "C" BOOL WINAPI lh_LockhartFootprints(const D3D12_RESOURCE_DESC* xdesc, UINT first, UINT num,
+                                             D3D12_PLACED_SUBRESOURCE_FOOTPRINT* layouts, UINT* rows, UINT64* rowSizes,
+                                             UINT64* total) {
+    if (!g_pcDevice || !xdesc) return FALSE;
+    D3D12_RESOURCE_DESC pc = pc_resource_desc(*xdesc);
+    UINT64 t = UINT64_MAX;
+    g_pcDevice->GetCopyableFootprints(&pc, first, num, 0, layouts, rows, rowSizes, &t);
+    if (total) *total = t;
+    return t != UINT64_MAX;
 }
