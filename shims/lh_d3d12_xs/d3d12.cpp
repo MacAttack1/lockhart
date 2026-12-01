@@ -93,8 +93,18 @@ extern "C" HRESULT WINAPI lh_D3D12SerializeVersionedRootSignature(const void* de
 // GetCustomHeapProperties(node 1, heap types 1/2/3); game+0x247878a: slot 8
 // CreateCommandQueue(desc, riid, &queue)), so each slot is implemented on top of a real PC
 // device as the game reaches it. Methods returning a structure are called Xbox-style as
-// fn(&result, device, args...) and are written that way here.
+// fn(&result, device, args...) and are written that way here - but some call sites (game+0x501f80e,
+// resource GetDesc) use the C++ member order fn(device, &result, ...). order_sret() looks at
+// which of the two is our object and swaps them when needed.
 namespace {
+
+template <class T> void order_sret(T*& ret, void*& self) {
+    if (lh::is_probe(ret) && !lh::is_probe(self)) {
+        void* object = (void*)ret;
+        ret = (T*)self;
+        self = object;
+    }
+}
 
 struct DeviceData {
     ID3D12Device* real;
@@ -232,6 +242,7 @@ HRESULT WINAPI Device_CreateFence(void* self, UINT64 initial, D3D12_FENCE_FLAGS 
 
 D3D12_HEAP_PROPERTIES* WINAPI Device_GetCustomHeapProperties(D3D12_HEAP_PROPERTIES* ret, void* self, UINT nodeMask,
                                                              D3D12_HEAP_TYPE type) {
+    order_sret(ret, self);
     ID3D12Device* real = data<DeviceData>(self)->real;
     if (real) {
         *ret = real->GetCustomHeapProperties(0, type);
@@ -742,6 +753,7 @@ void WINAPI Resource_Unmap(void* self, UINT sub, const D3D12_RANGE* range) {
     if (res_of(self)->committed) res_of(self)->real->Unmap(sub, range);
 }
 D3D12_RESOURCE_DESC* WINAPI Resource_GetDesc(D3D12_RESOURCE_DESC* ret, void* self) {  // struct return, Xbox-style
+    order_sret(ret, self);
     *ret = res_of(self)->desc;
     return ret;
 }
@@ -868,6 +880,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE real_cpu_handle(uint64_t gameHandle) {  // game hand
 
 HeapData* heap_of(void* w) { return data<HeapData>(w); }
 D3D12_DESCRIPTOR_HEAP_DESC* WINAPI Heap_GetDesc(D3D12_DESCRIPTOR_HEAP_DESC* ret, void* self) {
+    order_sret(ret, self);
     *ret = heap_of(self)->desc;
     return ret;
 }
@@ -1128,6 +1141,7 @@ D3D12_RESOURCE_DESC pc_resource_desc(const D3D12_RESOURCE_DESC& x) {
 }
 D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Device_GetResourceAllocationInfo(D3D12_RESOURCE_ALLOCATION_INFO* ret, void* self,
                                                                        UINT, UINT n, const D3D12_RESOURCE_DESC* descs) {
+    order_sret(ret, self);
     ID3D12Device* dev = data<DeviceData>(self)->real;
     std::vector<D3D12_RESOURCE_DESC> pc(n);
     for (UINT i = 0; i < n; i++) pc[i] = pc_resource_desc(descs[i]);
@@ -1838,6 +1852,7 @@ HRESULT WINAPI Device_CreatePipelineState57(void* self, const void* desc, REFIID
 D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Device_GetResourceAllocationInfo1(D3D12_RESOURCE_ALLOCATION_INFO* ret, void* self, UINT mask,
                                                                         UINT n, const D3D12_RESOURCE_DESC* descs,
                                                                         D3D12_RESOURCE_ALLOCATION_INFO1* each) {
+    order_sret(ret, self);
     Device_GetResourceAllocationInfo(ret, self, mask, n, descs);
     if (each) {
         UINT64 off = 0;
