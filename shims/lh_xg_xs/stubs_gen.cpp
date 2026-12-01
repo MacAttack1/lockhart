@@ -4,4 +4,3 @@
 #include "stub_runtime.h"
 
 LH_STUB(0, "xg_xs.dll", "XGCreateTextureComputer")
-LH_STUB(1, "xg_xs.dll", "XGSuggestSwizzleMode")

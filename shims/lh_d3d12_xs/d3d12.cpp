@@ -946,6 +946,9 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
 D3D12_RESOURCE_DESC pc_resource_desc(const D3D12_RESOURCE_DESC& x) {
     D3D12_RESOURCE_DESC pc = x;
     pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags & 0x7F);
+    // Xbox textures carry a swizzle mode in Layout (0x100 | mode, see XGSuggestSwizzleMode);
+    // PC lets the driver choose its own layout.
+    if (pc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && (int)pc.Layout > 3) pc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     if (pc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
     return pc;
@@ -1144,6 +1147,7 @@ const char* kSubName[] = {"RootSig", "VS", "PS", "DS", "HS", "GS", "CS", "Stream
                           "DSFormat", "SampleDesc", "NodeMask", "CachedPSO", "Flags", "DepthStencil1",
                           "ViewInstancing", "?", "AS", "MS", "DepthStencil2", "Rasterizer1", "Rasterizer2"};
 
+void dxbc_checksum(const uint8_t* data, uint32_t size, uint32_t out[4]);
 void describe_shader(const char* stage, const void* code, uint64_t size, bool verbose, bool* hasDxil) {
     uint8_t head[32];
     if (!code || size < 32 || !safe_read_bytes(head, code, 32)) {
@@ -1171,7 +1175,128 @@ void describe_shader(const char* stage, const void* code, uint64_t size, bool ve
         o += snprintf(parts + o, sizeof(parts) - o, "%s%s(%u)", i ? " " : "", cc, psize);
         if (o >= sizeof(parts) - 16) break;
     }
-    if (verbose) lh::log("    %s: %llu bytes, DXBC parts: %s", stage, size, parts);
+    uint32_t have[4] = {0, 0, 0, 0}, want[4] = {0, 0, 0, 0};
+    std::vector<uint8_t> copy(size);
+    if (safe_read_bytes(copy.data(), code, size)) {
+        memcpy(have, copy.data() + 4, 16);
+        dxbc_checksum(copy.data(), (uint32_t)size, want);
+    }
+    if (verbose)
+        lh::log("    %s: %llu bytes, DXBC parts: %s; digest %s", stage, size, parts,
+                memcmp(have, want, 16) == 0 ? "valid" : (have[0] | have[1] | have[2] | have[3]) ? "DIFFERENT (Xbox-signed?)" : "ZERO (unsigned)");
+}
+
+void dump_info_queue(void* self) {
+    ID3D12InfoQueue* q = nullptr;
+    if (FAILED(data<DeviceData>(self)->real->QueryInterface(__uuidof(ID3D12InfoQueue), (void**)&q))) return;
+    UINT64 n = q->GetNumStoredMessages();
+    for (UINT64 i = 0; i < n && i < 20; i++) {
+        SIZE_T len = 0;
+        q->GetMessage(i, nullptr, &len);
+        std::vector<uint8_t> buf(len);
+        auto m = (D3D12_MESSAGE*)buf.data();
+        if (SUCCEEDED(q->GetMessage(i, m, &len))) lh::log("    d3d12 debug: %s", m->pDescription);
+    }
+    q->ClearStoredMessages();
+    q->Release();
+}
+
+// DXBC container checksum (the "retail" digest D3D checks): MD5 with a custom final block.
+// Same algorithm as Wine/vkd3d-shader's dxbc checksum.
+namespace md5 {
+inline uint32_t rol(uint32_t x, int c) { return (x << c) | (x >> (32 - c)); }
+void transform(uint32_t st[4], const uint8_t blk[64]) {
+    static const uint32_t K[64] = {
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501, 0x698098d8, 0x8b44f7af,
+        0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+        0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8,
+        0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244, 0x432aff97,
+        0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+        0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391};
+    static const int R[64] = {7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+                              5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21,
+                              6, 10, 15, 21, 6, 10, 15, 21};
+    uint32_t M[16];
+    memcpy(M, blk, 64);
+    uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
+    for (int i = 0; i < 64; i++) {
+        uint32_t f;
+        int g;
+        if (i < 16) { f = (b & c) | (~b & d); g = i; }
+        else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) % 16; }
+        else if (i < 48) { f = b ^ c ^ d; g = (3 * i + 5) % 16; }
+        else { f = c ^ (b | ~d); g = (7 * i) % 16; }
+        uint32_t t = d;
+        d = c;
+        c = b;
+        b = b + rol(a + f + K[i] + M[g], R[i]);
+        a = t;
+    }
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+}
+}  // namespace md5
+void dxbc_checksum(const uint8_t* data, uint32_t size, uint32_t out[4]) {
+    // data = whole container; the checksum covers everything after magic + digest (20 bytes).
+    data += 20;
+    size -= 20;
+    uint32_t st[4] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476};
+    uint32_t full = size & ~63u, left = size & 63u;
+    for (uint32_t i = 0; i < full; i += 64) md5::transform(st, data + i);
+    uint8_t blk[64];
+    const uint32_t bits = size * 8, tail = (size * 2) | 1;
+    if (left >= 56) {
+        memset(blk, 0, 64);
+        memcpy(blk, data + full, left);
+        blk[left] = 0x80;
+        md5::transform(st, blk);
+        memset(blk, 0, 64);
+        memcpy(blk, &bits, 4);
+        memcpy(blk + 60, &tail, 4);
+        md5::transform(st, blk);
+    } else {
+        memset(blk, 0, 64);
+        memcpy(blk, &bits, 4);
+        memcpy(blk + 4, data + full, left);
+        blk[4 + left] = 0x80;
+        memcpy(blk + 60, &tail, 4);
+        md5::transform(st, blk);
+    }
+    memcpy(out, st, 16);
+}
+// Rebuild a container keeping only the parts a PC runtime knows (drops SFI0/PRIV and anything
+// Xbox-specific) and sign it with the checksum.
+std::vector<uint8_t>* pc_container(const uint8_t* src, size_t size) {
+    uint32_t count;
+    memcpy(&count, src + 28, 4);
+    static const uint32_t keep[] = {0x31475349 /*ISG1*/, 0x3147534F /*OSG1*/, 0x30565350 /*PSV0*/, 0x48534148 /*HASH*/,
+                                    0x4C495844 /*DXIL*/, 0x30535452 /*RTS0*/, 0x31475350 /*PSG1*/};
+    std::vector<std::pair<const uint8_t*, uint32_t>> parts;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t off, cc, ps;
+        memcpy(&off, src + 32 + 4 * i, 4);
+        if (off + 8 > size) return nullptr;
+        memcpy(&cc, src + off, 4);
+        memcpy(&ps, src + off + 4, 4);
+        for (uint32_t k : keep)
+            if (cc == k) parts.push_back({src + off, ps + 8});
+    }
+    auto* out = new std::vector<uint8_t>(32 + 4 * parts.size());
+    uint32_t off = (uint32_t)out->size();
+    for (size_t i = 0; i < parts.size(); i++) {
+        memcpy(out->data() + 32 + 4 * i, &off, 4);
+        out->insert(out->end(), parts[i].first, parts[i].first + parts[i].second);
+        off += parts[i].second;
+    }
+    uint32_t magic = 0x43425844, version = 1, total = (uint32_t)out->size(), n = (uint32_t)parts.size();
+    memcpy(out->data(), &magic, 4);
+    memcpy(out->data() + 20, &version, 4);
+    memcpy(out->data() + 24, &total, 4);
+    memcpy(out->data() + 28, &n, 4);
+    uint32_t sum[4];
+    dxbc_checksum(out->data(), total, sum);
+    memcpy(out->data() + 4, sum, 16);
+    return out;  // kept alive for the process (pipelines are few and small)
 }
 
 ID3D12Device2* device2(void* self) {
@@ -1232,6 +1357,35 @@ HRESULT WINAPI Device_CreatePipelineState(void* self, const D3D12_PIPELINE_STATE
         D3D12_PIPELINE_STATE_STREAM_DESC pd{pc.size(), pc.data()};
         hr = device2(self)->CreatePipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&real);
     }
+    if (FAILED(hr) && parsed && device2(self)) {
+        if (verbose) dump_info_queue(self);
+        // Second try: shaders re-packed with only PC parts and freshly signed.
+        for (size_t off = 0; off + 4 <= pc.size();) {
+            uint32_t type;
+            memcpy(&type, pc.data() + off, 4);
+            if (type >= sizeof(kSub) / sizeof(kSub[0]) || !kSub[type].size) break;
+            size_t payload = off + (kSub[type].align == 4 ? 4 : 8);
+            if ((type >= 1 && type <= 6) || type == 24 || type == 25) {
+                D3D12_SHADER_BYTECODE bc;
+                memcpy(&bc, pc.data() + payload, sizeof(bc));
+                if (bc.pShaderBytecode && bc.BytecodeLength >= 32) {
+                    if (auto* re = pc_container((const uint8_t*)bc.pShaderBytecode, bc.BytecodeLength)) {
+                        bc.pShaderBytecode = re->data();
+                        bc.BytecodeLength = re->size();
+                        memcpy(pc.data() + payload, &bc, sizeof(bc));
+                    }
+                }
+            }
+            off = (payload + kSub[type].size + 7) & ~(size_t)7;
+        }
+        D3D12_PIPELINE_STATE_STREAM_DESC pd2{pc.size(), pc.data()};
+        HRESULT hr2 = device2(self)->CreatePipelineState(&pd2, __uuidof(ID3D12PipelineState), (void**)&real);
+        if (verbose) {
+            lh::log("  retry with re-packed, re-signed shaders -> 0x%08lX", (unsigned long)hr2);
+            if (FAILED(hr2)) dump_info_queue(self);
+        }
+        if (SUCCEEDED(hr2)) hr = hr2;
+    }
     if (SUCCEEDED(hr)) {
         InterlockedIncrement(&g_psoReal);
         if (verbose) lh::log("  -> real PC pipeline created");
@@ -1258,8 +1412,11 @@ HRESULT WINAPI Device_CreateRootSignature(void* self, UINT, const void* blob, SI
     static volatile LONG n = 0;
     if (InterlockedIncrement(&n) <= 20 || FAILED(hr)) {
         const uint8_t* b = (const uint8_t*)blob;
-        lh::log("device #16 CreateRootSignature(%zu bytes, starts %02x%02x%02x%02x) -> 0x%08lX", (size_t)size,
-                size > 0 ? b[0] : 0, size > 1 ? b[1] : 0, size > 2 ? b[2] : 0, size > 3 ? b[3] : 0, (unsigned long)hr);
+        uint32_t want[4] = {0, 0, 0, 0};
+        if (size >= 32) dxbc_checksum(b, (uint32_t)size, want);  // checks Lockhart's checksum code too
+        lh::log("device #16 CreateRootSignature(%zu bytes, starts %02x%02x%02x%02x, digest %s) -> 0x%08lX", (size_t)size,
+                size > 0 ? b[0] : 0, size > 1 ? b[1] : 0, size > 2 ? b[2] : 0, size > 3 ? b[3] : 0,
+                size >= 32 && memcmp(b + 4, want, 16) == 0 ? "matches" : "differs", (unsigned long)hr);
     }
     if (FAILED(hr)) return hr;
     return wrap<UnknownData>("ID3D12RootSignature (Xbox)", g_sigVt, rs, out);
@@ -1288,6 +1445,21 @@ ID3D12Device* create_pc_device() {
             } else {
                 a->Release();
             }
+        }
+    }
+    // LH_D3D_DEBUG=1: turn on the D3D12 debug layer (needs Windows "Graphics Tools" optional
+    // feature) so the driver's reasons for refusing things are written to the log.
+    char dbg[8] = "";
+    if (GetEnvironmentVariableA("LH_D3D_DEBUG", dbg, sizeof(dbg)) && dbg[0] == '1') {
+        typedef HRESULT(WINAPI * GetDebugFn)(REFIID, void**);
+        auto getDebug = (GetDebugFn)GetProcAddress(pc_d3d12(), "D3D12GetDebugInterface");
+        ID3D12Debug* debug = nullptr;
+        if (getDebug && SUCCEEDED(getDebug(__uuidof(ID3D12Debug), (void**)&debug))) {
+            debug->EnableDebugLayer();
+            debug->Release();
+            lh::log("d3d12: debug layer enabled (LH_D3D_DEBUG=1)");
+        } else {
+            lh::log("d3d12: LH_D3D_DEBUG=1 but the debug layer is not installed (Settings > Optional features > Graphics Tools)");
         }
     }
     ID3D12Device* dev = nullptr;

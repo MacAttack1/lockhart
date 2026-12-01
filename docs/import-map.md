@@ -4,7 +4,7 @@ Generated from `game_scarlett_master.exe` (build timestamp 0x6AF783D4) by `tools
 
 - **587** imported functions across **68** DLLs
 - **477** load straight from Windows (56 DLLs)
-- **110** are Xbox-only and go through Lockhart shims — **66 implemented**
+- **110** are Xbox-only and go through Lockhart shims — **67 implemented**
 
 ## Xbox-only DLLs
 
@@ -19,7 +19,7 @@ Generated from `game_scarlett_master.exe` (build timestamp 0x6AF783D4) by `tools
 | Online | `libHttpClient.GDK.dll` | `shims/lh_httpclient` | 38/38 | Offline: every request fails cleanly |
 | Ray tracing | `XboxBvhBuilder.dll` | `shims/lh_xboxbvh` | 7/7 | Disabled on laptop profile; no-op builds |
 | Storage | `XCRDAPI.dll` | `shims/lh_xcrdapi` | 1/1 | Factory is a probe (staging-size call accepted). Next: queues/files over Win32 async IO and converted data |
-| Textures | `xg_xs.dll` | `shims/lh_xg_xs` | 0/2 | Xbox texture tiling info; textures are pre-converted so mostly linear layouts |
+| Textures | `xg_xs.dll` | `shims/lh_xg_xs` | 1/2 | Xbox texture tiling info; textures are pre-converted so mostly linear layouts |
 | Upscaling | `amd_fidelityfx_loader_xbox.dll` | `shims/lh_ffx` | 4/4 | Reports no upscaler (documented ffx-api answer). Next: forward to AMD PC FidelityFX DLL |
 | Video | `Bink2Scarlett.dll` | `shims/lh_bink` | 0/23 | Soft stubs: every call returns 0 (no video), logged once |
 
@@ -126,7 +126,7 @@ Generated from `game_scarlett_master.exe` (build timestamp 0x6AF783D4) by `tools
 
 ### `xg_xs.dll` (`shims/lh_xg_xs`)
 - [ ] `XGCreateTextureComputer`
-- [ ] `XGSuggestSwizzleMode`
+- [x] `XGSuggestSwizzleMode`
 
 ### `amd_fidelityfx_loader_xbox.dll` (`shims/lh_ffx`)
 - [x] `ffxCreateContext`
