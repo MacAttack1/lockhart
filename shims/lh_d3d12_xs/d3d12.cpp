@@ -493,8 +493,30 @@ ID3D12Device* create_pc_device() {
     typedef HRESULT(WINAPI * CreateFn)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
     auto create = pc_d3d12() ? (CreateFn)GetProcAddress(pc_d3d12(), "D3D12CreateDevice") : nullptr;
     if (!create) return nullptr;
+    // Use the discrete GPU: on laptops the default adapter is usually the integrated one.
+    // Pick the hardware adapter with the most dedicated video memory.
+    IDXGIAdapter1* best = nullptr;
+    SIZE_T bestMem = 0;
+    if (IDXGIFactory1* f = dxgi_factory()) {
+        IDXGIAdapter1* a = nullptr;
+        for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
+            DXGI_ADAPTER_DESC1 d{};
+            a->GetDesc1(&d);
+            lh::log("d3d12: adapter %u \"%ls\" %llu MB%s", i, d.Description,
+                    (unsigned long long)(d.DedicatedVideoMemory >> 20),
+                    (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ? " (software)" : "");
+            if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && d.DedicatedVideoMemory > bestMem) {
+                if (best) best->Release();
+                best = a;
+                bestMem = d.DedicatedVideoMemory;
+            } else {
+                a->Release();
+            }
+        }
+    }
     ID3D12Device* dev = nullptr;
-    HRESULT hr = create(nullptr, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), (void**)&dev);
+    HRESULT hr = create(best, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), (void**)&dev);
+    if (best) best->Release();
     if (FAILED(hr)) {
         lh::log("d3d12: PC D3D12CreateDevice failed 0x%08lX", (unsigned long)hr);
         return nullptr;

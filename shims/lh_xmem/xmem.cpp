@@ -274,7 +274,47 @@ extern "C" void* WINAPI lh_XMemVirtualAlloc(void* addr, SIZE_T size, DWORD type,
     const DWORD wprot = clean_protect(protect);
     TRACE("XMemVirtualAlloc(%p, 0x%zx, type 0x%lx, flags 0x%llx, prot 0x%lx)", addr, size, type, xflags, protect);
 
+    // The game also uses Windows placeholders itself (descriptor pool, game+0x1e86440):
+    //   1. XMemVirtualAlloc(NULL, total, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, 7, PAGE_NOACCESS)
+    //   2. VirtualFree(part, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)   -> splits it
+    //   3. XMemVirtualAlloc(part, size, MEM_REPLACE_PLACEHOLDER | MEM_RESERVE | 64 KB pages, ...)
+    //      -> a mappable range that physical pages are mapped into afterwards
+    const bool wantPlaceholder = (type & MEM_RESERVE_PLACEHOLDER) != 0;
+    const bool replacing = (type & MEM_REPLACE_PLACEHOLDER) != 0;
+    if (wantPlaceholder) {
+        void* p = pVirtualAlloc2(GetCurrentProcess(), addr, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
+                                 nullptr, 0);
+        if (!p) lh::log("XMemVirtualAlloc: placeholder of 0x%zx bytes failed (error %lu)", size, GetLastError());
+        TRACE("  -> game placeholder %p", p);
+        return p;
+    }
+
     Lock l;
+    if (replacing && addr) {
+        if (large && (wtype & MEM_RESERVE) && !(wtype & MEM_COMMIT)) {
+            // The game's own placeholder becomes one of our mappable reservations: split it into 64 KB slots.
+            auto base = (uint8_t*)addr;
+            uint64_t sz = (size + kPage - 1) & ~(kPage - 1);
+            for (uint64_t off = 0; off + kPage < sz; off += kPage) {
+                if (!realVirtualFree(base + off, kPage, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+                    lh::log("XMemVirtualAlloc: splitting the game's placeholder failed at %p (error %lu)", base + off,
+                            GetLastError());
+                    return nullptr;
+                }
+            }
+            Reservation r{base, sz, pageSize, wprot, std::vector<uint8_t>((size_t)(sz / kPage), Placeholder)};
+            g_res.emplace(base, std::move(r));
+            TRACE("  -> game placeholder %p became a mappable range of %llu KB", base, (unsigned long long)(sz >> 10));
+            return base;
+        }
+        // Ordinary memory in place of the placeholder (documented two-step: replace, then commit).
+        void* p = pVirtualAlloc2(GetCurrentProcess(), addr, size, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER,
+                                 (wtype & MEM_COMMIT) ? PAGE_NOACCESS : wprot, nullptr, 0);
+        if (p && (wtype & MEM_COMMIT) && !realVirtualAlloc(p, size, MEM_COMMIT, wprot)) p = nullptr;
+        if (!p) lh::log("XMemVirtualAlloc: replacing placeholder %p failed (error %lu)", addr, GetLastError());
+        return p;
+    }
+
     // Committing inside one of our placeholder reservations.
     if (addr && (wtype & MEM_COMMIT)) {
         if (Reservation* r = find_res(addr)) {

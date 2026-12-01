@@ -138,6 +138,29 @@ void test_xmem(HMODULE x) {
         result(false, "2 MB cluster setup");
     }
 
+    // The game's own placeholder pattern (descriptor pool, game+0x1e86440): reserve a placeholder,
+    // split it with VirtualFree(MEM_PRESERVE_PLACEHOLDER), turn a part into a mappable range, map pages.
+    auto ph = (uint8_t*)VAlloc(nullptr, 3 << 20, 0x42000, 7, PAGE_NOACCESS);
+    result(ph != nullptr, "game-style placeholder reserve (MEM_RESERVE_PLACEHOLDER)");
+    if (ph) {
+        result(VirtualFree(ph, 1 << 20, MEM_RELEASE | 0x2 /*MEM_PRESERVE_PLACEHOLDER*/) == TRUE,
+               "split it with VirtualFree(MEM_PRESERVE_PLACEHOLDER)");
+        auto part = (uint8_t*)VAlloc(ph, 1 << 20, 0x20406000, 0x27, 0x1004);
+        result(part == ph, "replace the first part with a 64 KB-page mappable range");
+        ULONG_PTR pp[16];
+        ULONG_PTR pc = 16;
+        if (part && PAlloc(0x280, &pc, pp)) {
+            result(Map(part, 16, pp) == part && safe_write((volatile uint64_t*)(part + 0xFFF8), 42) &&
+                       safe_read((volatile uint64_t*)(part + 0xFFF8), &v) && v == 42,
+                   "map physical pages into it and use them");
+            result(VirtualFree(part, 0, MEM_RELEASE) == TRUE, "release the mappable part");
+            PFree(pc, pp);
+        } else {
+            result(false, "physical pages for the placeholder part");
+        }
+        VirtualFree(ph + (1 << 20), 0, MEM_RELEASE);  // the remaining 2 MB placeholder
+    }
+
     // Large-page committed memory (game+0x193e204 pattern): ordinary memory, 2 MB aligned.
     auto lp = (uint8_t*)VAlloc(nullptr, 3 << 20, 0x20003000, 0x283, 0x2004);
     result(lp && ((uintptr_t)lp & 0x1FFFFF) == 0 && safe_write((volatile uint64_t*)(lp + (3 << 20) - 8), 1),
