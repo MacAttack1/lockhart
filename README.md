@@ -45,7 +45,8 @@ one also writes `lockhart_crash.dmp`. Unimplemented functions and probe methods 
 
 ## Build and run
 
-**Follow [`BUILD-AND-RUN.md`](BUILD-AND-RUN.md)** for the full first-time steps. In short:
+**Follow [`BUILD-AND-RUN.md`](BUILD-AND-RUN.md)** for the full first-time steps. Start by double-clicking
+`prereqs.bat`, which installs everything needed. In short:
 
 Needs **Visual Studio 2022** with "Desktop development with C++" (includes CMake).
 

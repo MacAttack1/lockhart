@@ -7,27 +7,32 @@ That is success at this stage — it means everything before it worked. Send bac
 
 ---
 
-## 1. Install the tools (once)
+## 1–2. Install everything (once) — automatic
 
-1. **Visual Studio 2022 Community** — https://visualstudio.microsoft.com/vs/community/
-   In the installer tick **"Desktop development with C++"** (this includes CMake and the Windows SDK).
-2. **Git for Windows** (if you don't have it) — https://git-scm.com/download/win
-3. **Python 3** (only needed if you want to run the tools in `tools\`) — optional.
+Download the repo (or just `prereqs.bat` + `prereqs.ps1`) and **double-click `prereqs.bat`**.
+It asks for administrator rights, checks each item below, and installs whatever is missing:
 
-## 2. Install what the game needs from Windows (once)
+- Visual Studio 2022 Community with "Desktop development with C++" (includes CMake) — several GB
+- Git for Windows
+- Visual C++ 2015–2022 Redistributable (x64), updated to the latest
+- Microsoft GameInput
+- Gaming Services and the Xbox app (Microsoft Store) — provides `xgameruntime.dll`
+- It also checks your Windows version and offers to set the page file to "System managed"
 
-Open **Terminal (Admin)** and run:
+It's safe to run again any time. At the end it prints a summary; anything marked PROBLEM has a
+note saying how to fix it by hand. **Restart the PC if it installed anything**, then open the Xbox
+app once and sign in.
 
-```bat
-winget install Microsoft.GameInput
-winget install Microsoft.VCRedist.2015+.x64
-```
+<details><summary>Doing it by hand instead</summary>
 
-Then install the **Xbox app** from the Microsoft Store and sign in once. That installs
-*Gaming Services*, which provides `xgameruntime.dll` — the game can't start without it.
-
-Make sure Windows' page file is on "System managed" (Settings → System → About → Advanced system
-settings → Performance → Settings → Advanced → Virtual memory). The game reserves a lot of memory.
+1. Visual Studio 2022 Community — https://visualstudio.microsoft.com/vs/community/ — tick
+   **"Desktop development with C++"**.
+2. Git — https://git-scm.com/download/win
+3. In **Terminal (Admin)**: `winget install Microsoft.GameInput` and
+   `winget install Microsoft.VCRedist.2015+.x64`
+4. Install the **Xbox app** from the Microsoft Store and sign in once (installs Gaming Services).
+5. Page file on "System managed" (System Properties → Advanced → Performance → Virtual memory).
+</details>
 
 ## 3. Get and build Lockhart
 
