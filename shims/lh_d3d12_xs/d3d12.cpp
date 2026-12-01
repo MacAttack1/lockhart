@@ -601,7 +601,7 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
     uint64_t offset = 0, sectionSize = 0, contiguous = 0;
     D3D12_RESOURCE_DESC pc = *desc;
     pc.Alignment = 0;
-    pc.Flags = (D3D12_RESOURCE_FLAGS)((pc.Flags & 0x7F) | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+    pc.Flags = (D3D12_RESOURCE_FLAGS)((pc.Flags & 0x7F) | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);  // = pc_resource_desc for buffers
     D3D12_RESOURCE_ALLOCATION_INFO info = dev->GetResourceAllocationInfo(0, 1, &pc);
     const char* why = nullptr;
     if (!xmem_lookup() || !xmem_lookup()((void*)address, &section, &offset, &sectionSize, &contiguous))
@@ -931,6 +931,37 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
     data<DeviceData>(self)->real->CreateShaderResourceView(r, &v, h);
 }
 
+// device #25 GetResourceAllocationInfo(visibleMask, count, descs) -> struct (Xbox ABI: the
+// result pointer comes first, then the device). The game sizes and aligns its own memory with
+// this before placing resources there (#133), so the answer must be the PC one - computed the
+// same way #133 will create the resource (Xbox-only flag bits dropped; buffers cross-adapter).
+D3D12_RESOURCE_DESC pc_resource_desc(const D3D12_RESOURCE_DESC& x) {
+    D3D12_RESOURCE_DESC pc = x;
+    pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags & 0x7F);
+    if (pc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+    return pc;
+}
+D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Device_GetResourceAllocationInfo(D3D12_RESOURCE_ALLOCATION_INFO* ret, void* self,
+                                                                       UINT, UINT n, const D3D12_RESOURCE_DESC* descs) {
+    ID3D12Device* dev = data<DeviceData>(self)->real;
+    std::vector<D3D12_RESOURCE_DESC> pc(n);
+    for (UINT i = 0; i < n; i++) pc[i] = pc_resource_desc(descs[i]);
+    D3D12_RESOURCE_ALLOCATION_INFO info = dev->GetResourceAllocationInfo(0, n, pc.data());
+    if (info.SizeInBytes == UINT64_MAX) {  // e.g. an Xbox alignment PC can't honour: let PC choose
+        for (auto& d : pc) d.Alignment = 0;
+        info = dev->GetResourceAllocationInfo(0, n, pc.data());
+    }
+    static volatile LONG logs = 0;
+    if (InterlockedIncrement(&logs) <= 30 && n)
+        lh::log("device #25 GetResourceAllocationInfo(%u descs; first: dim %d, %llux%ux%u, mips %u, format %d, layout %d, flags 0x%x, align 0x%llx) -> %llu bytes, align 0x%llx",
+                n, (int)descs[0].Dimension, descs[0].Width, descs[0].Height, (unsigned)descs[0].DepthOrArraySize,
+                (unsigned)descs[0].MipLevels, (int)descs[0].Format, (int)descs[0].Layout, (unsigned)descs[0].Flags,
+                descs[0].Alignment, info.SizeInBytes, info.Alignment);
+    *ret = info;
+    return ret;
+}
+
 // device #16 CreateRootSignature(nodeMask, blob, size, riid, &root). The blob comes from the
 // game's compiled shaders; PC accepts standard serialized root signatures. Logged either way.
 HRESULT WINAPI Device_CreateRootSignature(void* self, UINT, const void* blob, SIZE_T size, REFIID, void** out) {
@@ -1030,6 +1061,7 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         vt[23] = (void*)&Device_CopyDescriptors;
         vt[24] = (void*)&Device_CopyDescriptorsSimple;
         vt[70] = (void*)&Device_CreateShaderResourceViewAtAddress;
+        vt[25] = (void*)&Device_GetResourceAllocationInfo;
         g_heapVt = lh::probe_vtable_copy();
         g_heapVt[6] = (void*)&Object_SetName;
         g_heapVt[8] = (void*)&Heap_GetDesc;
