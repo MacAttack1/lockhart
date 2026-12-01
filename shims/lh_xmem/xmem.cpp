@@ -26,6 +26,7 @@
 #include "../../common/cpucompat.h"
 #include "../../common/gameprobe.h"
 #include "../../common/xboxpaths.h"
+#include <intrin.h>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -475,6 +476,27 @@ extern "C" BOOL WINAPI lh_XMemFreePhysicalPages(ULONG_PTR count, ULONG_PTR* page
     return TRUE;
 }
 
+// Diagnostic: a map call that puts one physical page at more than one address. (Seen: one
+// page of section 3 backing every 64 KB slot of a big reservation, which made unrelated game
+// data overwrite each other.)
+static void log_repeated_pfns(const char* fn, void* va, ULONG_PTR count, const ULONG_PTR* pages, void* caller) {
+    if (!pages || count < 2) return;
+    ULONG_PTR repeats = 0, zeros = 0;
+    for (ULONG_PTR i = 1; i < count; i++) {
+        if (pages[i] == pages[i - 1]) repeats++;
+        if (!pages[i]) zeros++;
+    }
+    static volatile LONG n = 0;
+    if ((repeats || zeros) && InterlockedIncrement(&n) <= 20) {
+        char where[300];
+        lh::describe_address(caller, where, sizeof(where));
+        lh::log("%s(%p, %llu pages) from %s: %llu repeated / %llu zero PFNs; first: 0x%llx 0x%llx 0x%llx 0x%llx", fn, va,
+                (unsigned long long)count, where, (unsigned long long)repeats, (unsigned long long)zeros,
+                (unsigned long long)pages[0], (unsigned long long)pages[1], (unsigned long long)(count > 2 ? pages[2] : 0),
+                (unsigned long long)(count > 3 ? pages[3] : 0));
+    }
+}
+
 LH_EXPORT(lh_XMemMapPhysicalPages, "XMemMapPhysicalPages")
 extern "C" void* WINAPI lh_XMemMapPhysicalPages(void* va, ULONG_PTR count, ULONG_PTR* pages) {
     Lock l;
@@ -486,6 +508,7 @@ extern "C" void* WINAPI lh_XMemMapPhysicalPages(void* va, ULONG_PTR count, ULONG
     }
     const uint64_t per = r->pageSize / kPage;  // slots covered by one PFN (1, or 32 for 2 MB)
     const uint64_t first = ((uint8_t*)va - r->base) / kPage;
+    log_repeated_pfns("XMemMapPhysicalPages", va, count, pages, _ReturnAddress());
     for (ULONG_PTR i = 0; i < count; i++) {
         for (uint64_t k = 0; k < per; k++) {
             uint64_t slot = first + i * per + k;
@@ -504,6 +527,7 @@ LH_EXPORT(lh_XMemMapPhysicalPagesScatter, "XMemMapPhysicalPagesScatter")
 extern "C" BOOL WINAPI lh_XMemMapPhysicalPagesScatter(void** vas, ULONG_PTR count, ULONG_PTR* pages) {
     if (!vas) return FALSE;
     Lock l;
+    log_repeated_pfns("XMemMapPhysicalPagesScatter", vas[0], count, pages, _ReturnAddress());
     for (ULONG_PTR i = 0; i < count; i++) {
         Reservation* r = find_res(vas[i]);
         if (!r) {
