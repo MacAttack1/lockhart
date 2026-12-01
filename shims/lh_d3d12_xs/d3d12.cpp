@@ -13,6 +13,7 @@
 // uses are logged. Stage 2: a real ID3D12Device wrapper over the PC runtime.
 #include "stub_runtime.h"
 #include "probe.h"
+#include <d3d12.h>
 
 namespace {
 
@@ -79,12 +80,103 @@ extern "C" HRESULT WINAPI lh_D3D12SerializeVersionedRootSignature(const void* de
     return hr;
 }
 
+// ------------------------------------------------------------------ device (Stage 2 begins)
+// The Xbox ID3D12Device keeps the PC method order (checked at game+0x2478731: slot 26
+// GetCustomHeapProperties(node 1, heap types 1/2/3); game+0x247878a: slot 8
+// CreateCommandQueue(desc, riid, &queue)), so each slot is implemented on top of a real PC
+// device as the game reaches it. Methods returning a structure are called Xbox-style as
+// fn(&result, device, args...) and are written that way here.
+namespace {
+
+struct DeviceData {
+    ID3D12Device* real;
+};
+struct QueueData {
+    ID3D12CommandQueue* real;
+    D3D12_COMMAND_QUEUE_DESC desc;
+};
+
+template <class T> T* data(void* self) { return (T*)lh::probe_data(self); }
+
+void** g_queueVt;
+
+D3D12_HEAP_PROPERTIES* WINAPI Device_GetCustomHeapProperties(D3D12_HEAP_PROPERTIES* ret, void* self, UINT nodeMask,
+                                                             D3D12_HEAP_TYPE type) {
+    ID3D12Device* real = data<DeviceData>(self)->real;
+    if (real) {
+        *ret = real->GetCustomHeapProperties(0, type);
+    } else {
+        *ret = D3D12_HEAP_PROPERTIES{D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0, 1, 1};
+    }
+    static volatile LONG logged = 0;
+    if (InterlockedIncrement(&logged) <= 4)
+        lh::log("device #26 GetCustomHeapProperties(node %u, type %d) -> cpu page %d, pool %d", nodeMask, (int)type,
+                (int)ret->CPUPageProperty, (int)ret->MemoryPoolPreference);
+    return ret;
+}
+
+HRESULT WINAPI Device_CreateCommandQueue(void* self, const D3D12_COMMAND_QUEUE_DESC* desc, REFIID, void** out) {
+    if (!out || !desc) return E_POINTER;
+    *out = nullptr;
+    ID3D12Device* real = data<DeviceData>(self)->real;
+    lh::log("device #8 CreateCommandQueue(type %d, priority %d, flags 0x%x, node mask 0x%x)", (int)desc->Type,
+            desc->Priority, (unsigned)desc->Flags, desc->NodeMask);
+    if (!real) return E_FAIL;
+    D3D12_COMMAND_QUEUE_DESC pc = *desc;
+    pc.Flags = (D3D12_COMMAND_QUEUE_FLAGS)(pc.Flags & D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT);
+    pc.NodeMask = 0;
+    if (pc.Priority != D3D12_COMMAND_QUEUE_PRIORITY_NORMAL && pc.Priority != D3D12_COMMAND_QUEUE_PRIORITY_HIGH)
+        pc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;  // global realtime needs admin rights on PC
+    ID3D12CommandQueue* q = nullptr;
+    HRESULT hr = real->CreateCommandQueue(&pc, __uuidof(ID3D12CommandQueue), (void**)&q);
+    if (FAILED(hr)) {
+        lh::log("  PC CreateCommandQueue failed 0x%08lX", (unsigned long)hr);
+        return hr;
+    }
+    void* obj = lh::make_probe_object("ID3D12CommandQueue (Xbox)", g_queueVt, sizeof(QueueData));
+    if (!obj) {
+        q->Release();
+        return E_OUTOFMEMORY;
+    }
+    data<QueueData>(obj)->real = q;
+    data<QueueData>(obj)->desc = pc;
+    *out = obj;
+    return S_OK;
+}
+
+ID3D12Device* create_pc_device() {
+    typedef HRESULT(WINAPI * CreateFn)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+    auto create = pc_d3d12() ? (CreateFn)GetProcAddress(pc_d3d12(), "D3D12CreateDevice") : nullptr;
+    if (!create) return nullptr;
+    ID3D12Device* dev = nullptr;
+    HRESULT hr = create(nullptr, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), (void**)&dev);
+    if (FAILED(hr)) {
+        lh::log("d3d12: PC D3D12CreateDevice failed 0x%08lX", (unsigned long)hr);
+        return nullptr;
+    }
+    LUID luid = dev->GetAdapterLuid();
+    lh::log("d3d12: real PC device created (adapter LUID %08lx:%08lx)", (unsigned long)luid.HighPart,
+            (unsigned long)luid.LowPart);
+    return dev;
+}
+
+}  // namespace
+
 LH_EXPORT(lh_D3D12XboxCreateDevice, "D3D12XboxCreateDevice")
 extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* params, const void* riid, void** device) {
     lh::log("D3D12XboxCreateDevice(adapter %p)", adapter);
     log_dwords("params", params, 16);
     log_guid("riid", riid);
     if (!device) return S_FALSE;  // "could a device be created?" -> yes
-    *device = lh::make_probe("ID3D12Device (Xbox)");
-    return *device ? S_OK : E_OUTOFMEMORY;
+    static void* instance = [] {
+        g_queueVt = lh::probe_vtable_copy();
+        void** vt = lh::probe_vtable_copy();
+        vt[8] = (void*)&Device_CreateCommandQueue;
+        vt[26] = (void*)&Device_GetCustomHeapProperties;
+        void* obj = lh::make_probe_object("ID3D12Device (Xbox)", vt, sizeof(DeviceData));
+        if (obj) data<DeviceData>(obj)->real = create_pc_device();
+        return obj;
+    }();
+    *device = instance;
+    return instance ? S_OK : E_OUTOFMEMORY;
 }

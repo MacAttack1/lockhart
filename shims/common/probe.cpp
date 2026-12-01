@@ -20,9 +20,49 @@ struct ProbeObject {
     alignas(16) uint8_t extra[1];  // implementation state for make_probe_object
 };
 
+// Registry of live probe objects. Methods that return a structure by value are called by the
+// Xbox runtime as fn(&result, object, args...), so the object arrives in the second register;
+// the registry lets us recognise that and report the right interface and arguments.
+SRWLOCK g_regLock = SRWLOCK_INIT;
+void* g_reg[4096];
+int g_regCount = 0;
+
+void register_probe(void* p) {
+    AcquireSRWLockExclusive(&g_regLock);
+    if (g_regCount < 4096) g_reg[g_regCount++] = p;
+    ReleaseSRWLockExclusive(&g_regLock);
+}
+bool is_probe(const void* p) {
+    AcquireSRWLockShared(&g_regLock);
+    bool found = false;
+    for (int i = 0; i < g_regCount && !found; i++) found = g_reg[i] == p;
+    ReleaseSRWLockShared(&g_regLock);
+    return found;
+}
+
 uint64_t probe_call(ProbeObject* self, int index, uint64_t a1, uint64_t a2, uint64_t a3, void* caller) {
     char where[300];
     describe_address(caller, where, sizeof(where));
+    if (!is_probe(self) && is_probe((void*)a1)) {
+        // struct-returning method: (result buffer, object, args...)
+        ProbeObject* obj = (ProbeObject*)a1;
+        log("PROBE %s method #%d (vtable offset 0x%x) RETURNS A STRUCT: result buffer %p, args(0x%llx, 0x%llx) "
+            "called from %s", obj->name, index, index * 8, (void*)self, a2, a3, where);
+        CONTEXT ctx;
+        RtlCaptureContext(&ctx);
+        log("  stack:");
+        log_stack(ctx);
+        char buf[8] = {};
+        if (GetEnvironmentVariableA("LH_CONTINUE", buf, sizeof(buf)) && buf[0] == '1') return (uint64_t)self;
+        char msg[640];
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                    "The game called method #%d of %s (returns a structure), which Lockhart doesn't implement yet.\n"
+                    "(called from %s)\n\nDetails and the call stack are in lockhart.log.",
+                    index, obj->name, where);
+        MessageBoxA(nullptr, msg, "Lockhart", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+        TerminateProcess(GetCurrentProcess(), 0xC0DE);
+        return 0;
+    }
 
     if (index == 1 || index == 2) return 1;  // AddRef / Release
     if (index == 0) {                        // QueryInterface(riid, ppv)
@@ -91,6 +131,7 @@ void* make_probe_object(const char* name, void** vt, size_t extra_bytes) {
     if (!p) return nullptr;
     p->vtbl = vt;
     p->name = name;
+    register_probe(p);
     return p;
 }
 
@@ -103,6 +144,7 @@ void* make_probe(const char* name, const ProbeRule* rules, int rule_count) {
     p->name = name;
     p->rules = rules;
     p->rule_count = rule_count;
+    register_probe(p);
     log("probe created: %s at %p", name, p);
     return p;
 }
