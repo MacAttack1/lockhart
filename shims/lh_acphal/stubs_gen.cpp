@@ -3,12 +3,3 @@
 // and stops the game (set LH_CONTINUE=1 to keep going and return 0).
 #include "stub_runtime.h"
 
-LH_STUB(0, "AcpHal.dll", "AcpHalAllocateShapeContexts")
-LH_STUB(1, "AcpHal.dll", "AcpHalCreate")
-LH_STUB(2, "AcpHal.dll", "AcpHalReleaseShapeContexts")
-LH_STUB(3, "AcpHal.dll", "ApuAlloc")
-LH_STUB(4, "AcpHal.dll", "ApuCreateHeap")
-LH_STUB(5, "AcpHal.dll", "ApuFree")
-LH_STUB(6, "AcpHal.dll", "ApuIsVirtualAddressValid")
-LH_STUB(7, "AcpHal.dll", "ApuMapApuAddress")
-LH_STUB(8, "AcpHal.dll", "ApuMapVirtualAddress")

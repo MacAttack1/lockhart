@@ -370,6 +370,10 @@ inline void install_game_probes() {
     using namespace gameprobe_detail;
     static volatile LONG once = 0;
     if (InterlockedExchange(&once, 1)) return;
+    // Off by default since the shader-corruption hunt is over (the cause was xmem's PFN
+    // numbering); set LH_GAME_PROBES=1 to bring the hooks back.
+    char on[8] = {};
+    if (!GetEnvironmentVariableA("LH_GAME_PROBES", on, sizeof(on)) || on[0] != '1') return;
     g_image = (uint8_t*)GetModuleHandleW(nullptr);
     auto nt = (IMAGE_NT_HEADERS64*)(g_image + ((IMAGE_DOS_HEADER*)g_image)->e_lfanew);
     const size_t imageSize = nt->OptionalHeader.SizeOfImage;

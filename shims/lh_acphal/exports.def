@@ -1,11 +1,11 @@
 LIBRARY "AcpHal.dll"
 EXPORTS
-    AcpHalAllocateShapeContexts=lh_stub_0
-    AcpHalCreate=lh_stub_1
-    AcpHalReleaseShapeContexts=lh_stub_2
-    ApuAlloc=lh_stub_3
-    ApuCreateHeap=lh_stub_4
-    ApuFree=lh_stub_5
-    ApuIsVirtualAddressValid=lh_stub_6
-    ApuMapApuAddress=lh_stub_7
-    ApuMapVirtualAddress=lh_stub_8
+    AcpHalAllocateShapeContexts=lh_AcpHalAllocateShapeContexts
+    AcpHalCreate=lh_AcpHalCreate
+    AcpHalReleaseShapeContexts=lh_AcpHalReleaseShapeContexts
+    ApuAlloc=lh_ApuAlloc
+    ApuCreateHeap=lh_ApuCreateHeap
+    ApuFree=lh_ApuFree
+    ApuIsVirtualAddressValid=lh_ApuIsVirtualAddressValid
+    ApuMapApuAddress=lh_ApuMapApuAddress
+    ApuMapVirtualAddress=lh_ApuMapVirtualAddress

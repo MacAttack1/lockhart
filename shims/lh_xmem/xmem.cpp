@@ -514,11 +514,11 @@ static void log_repeated_pfns(const char* fn, void* va, ULONG_PTR count, const U
     if (!pages || count < 2) return;
     ULONG_PTR repeats = 0, zeros = 0;
     for (ULONG_PTR i = 1; i < count; i++) {
-        if (pages[i] == pages[i - 1]) repeats++;
+        if (pages[i] && pages[i] == pages[i - 1]) repeats++;
         if (!pages[i]) zeros++;
     }
     static volatile LONG n = 0;
-    if ((repeats || zeros) && InterlockedIncrement(&n) <= 20) {
+    if (repeats && InterlockedIncrement(&n) <= 20) {  // zeros are normal (unmap those slots)
         char where[300];
         lh::describe_address(caller, where, sizeof(where));
         lh::log("%s(%p, %llu pages) from %s: %llu repeated / %llu zero PFNs; first: 0x%llx 0x%llx 0x%llx 0x%llx", fn, va,

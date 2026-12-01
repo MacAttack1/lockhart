@@ -4,15 +4,15 @@ Generated from `game_scarlett_master.exe` (build timestamp 0x6AF783D4) by `tools
 
 - **587** imported functions across **68** DLLs
 - **477** load straight from Windows (56 DLLs)
-- **110** are Xbox-only and go through Lockhart shims — **68 implemented**
+- **110** are Xbox-only and go through Lockhart shims — **87 implemented**
 
 ## Xbox-only DLLs
 
 | Area | Xbox DLL | Source | Done | Plan |
 |---|---|---|---|---|
-| Audio | `AcpHal.dll` | `shims/lh_acphal` | 0/9 | Required at startup (failure asserts). Next: emulate audio-processor heap + shape contexts |
-| Audio | `chad.dll` | `shims/lh_chad` | 0/5 | Next: software DSP |
-| Audio | `xapu.dll` | `shims/lh_xapu` | 0/5 | Required at startup (XApuConnect). Next: software command queue |
+| Audio | `AcpHal.dll` | `shims/lh_acphal` | 9/9 | Required at startup (failure asserts). Next: emulate audio-processor heap + shape contexts |
+| Audio | `chad.dll` | `shims/lh_chad` | 5/5 | Next: software DSP |
+| Audio | `xapu.dll` | `shims/lh_xapu` | 5/5 | Required at startup (XApuConnect). Next: software command queue |
 | Graphics | `d3d12_xs.dll` | `shims/lh_d3d12_xs` | 3/3 | Entry points done; the device is a probe that logs the methods the game needs. Next: real device over PC D3D12, shader translation + cache |
 | Input | `GameInput.dll` | `shims/lh_gameinput` | 1/1 | Forward to the PC GameInput runtime |
 | Memory | `xmem.dll` | `shims/lh_xmem` | 12/12 | Emulate physical-page allocation on VirtualAlloc; budget for 6 GB VRAM |
@@ -26,29 +26,29 @@ Generated from `game_scarlett_master.exe` (build timestamp 0x6AF783D4) by `tools
 ## Xbox functions
 
 ### `AcpHal.dll` (`shims/lh_acphal`)
-- [ ] `AcpHalAllocateShapeContexts`
-- [ ] `AcpHalCreate`
-- [ ] `AcpHalReleaseShapeContexts`
-- [ ] `ApuAlloc`
-- [ ] `ApuCreateHeap`
-- [ ] `ApuFree`
-- [ ] `ApuIsVirtualAddressValid`
-- [ ] `ApuMapApuAddress`
-- [ ] `ApuMapVirtualAddress`
+- [x] `AcpHalAllocateShapeContexts`
+- [x] `AcpHalCreate`
+- [x] `AcpHalReleaseShapeContexts`
+- [x] `ApuAlloc`
+- [x] `ApuCreateHeap`
+- [x] `ApuFree`
+- [x] `ApuIsVirtualAddressValid`
+- [x] `ApuMapApuAddress`
+- [x] `ApuMapVirtualAddress`
 
 ### `chad.dll` (`shims/lh_chad`)
-- [ ] `XDspActivate`
-- [ ] `XDspConnectWithMaximumStreamLimit`
-- [ ] `XDspDeactivate`
-- [ ] `XDspDisconnect`
-- [ ] `XDspSubmitCommand`
+- [x] `XDspActivate`
+- [x] `XDspConnectWithMaximumStreamLimit`
+- [x] `XDspDeactivate`
+- [x] `XDspDisconnect`
+- [x] `XDspSubmitCommand`
 
 ### `xapu.dll` (`shims/lh_xapu`)
-- [ ] `XApuConnect`
-- [ ] `XApuDequeueResult`
-- [ ] `XApuDisconnect`
-- [ ] `XApuEnqueueCommand`
-- [ ] `XApuGetResultCount`
+- [x] `XApuConnect`
+- [x] `XApuDequeueResult`
+- [x] `XApuDisconnect`
+- [x] `XApuEnqueueCommand`
+- [x] `XApuGetResultCount`
 
 ### `d3d12_xs.dll` (`shims/lh_d3d12_xs`)
 - [x] `D3D12ConfigureVirtualMemoryX`
