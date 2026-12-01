@@ -293,11 +293,51 @@ void WINAPI Queue_ExecuteCommandLists(void* self, UINT count, void* const* lists
     data<QueueData>(self)->real->ExecuteCommandLists(n, real);
 }
 
-// device #79: Xbox-only, called once as (2, 0, 0, 0) after frame-timing setup (game+0x2478de4);
-// a failure aborts startup. Nothing to configure on PC.
-HRESULT WINAPI Device_Xbox79(void*, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
-    lh::log("device #79(0x%llx, 0x%llx, 0x%llx, 0x%llx) -> S_OK (Xbox-only setting, nothing to do on PC)", a, b, c, d);
+// Frame pacing (Xbox-only, set up by the function at game+0x247ab10). The game turns the display
+// refresh rate into a frame interval and calls:
+//   #78 SetFrameIntervalX(output = NULL, lengthInMicroseconds, periodInIntervals, flags)
+//   #79 ScheduleFrameEventX(type, offsetInMicroseconds, output = NULL, flags)
+// A failure aborts startup. PC has no equivalent (pacing happens at present time), so the values
+// are recorded for the frame-event timer the game will wait on later.
+volatile LONG g_frameIntervalUs = 16667, g_framePeriod = 1;
+
+HRESULT WINAPI Device_SetFrameIntervalX(void*, void* output, UINT lengthUs, UINT period, UINT flags) {
+    if (lengthUs) InterlockedExchange(&g_frameIntervalUs, (LONG)lengthUs);
+    if (period) InterlockedExchange(&g_framePeriod, (LONG)period);
+    lh::log("device #78 SetFrameIntervalX(output %p, %u us, period %u, flags 0x%x) -> S_OK (%.1f fps target)", output,
+            lengthUs, period, flags, lengthUs && period ? 1e6 / ((double)lengthUs * period) : 0.0);
     return S_OK;
+}
+
+HRESULT WINAPI Device_ScheduleFrameEventX(void*, uint64_t type, uint64_t offsetUs, uint64_t output, uint64_t flags) {
+    lh::log("device #79 ScheduleFrameEventX(type %llu, offset %llu us, output 0x%llx, flags 0x%llx) -> S_OK", type,
+            offsetUs, output, flags);
+    return S_OK;
+}
+
+// device #74: called right after the game maps physical pages into its GPU view
+// (game+0x1e6c2bb) as (address, page count, &handle) - the Xbox page-pool registration used for
+// tiled/sparse resources. On PC that memory is already ours through xmem's mapping; hand out a
+// handle and remember the range for the tiled-resource work later.
+volatile LONG64 g_nextPagePool = 1;
+HRESULT WINAPI Device_RegisterPagePoolX(void*, void* address, UINT pages, uint64_t* handle) {
+    uint64_t h = (uint64_t)InterlockedIncrement64(&g_nextPagePool);
+    if (handle) *handle = h;
+    lh::log("device #74 RegisterPagePoolX(%p, %u pages = %u MB) -> handle %llu", address, pages, pages >> 4,
+            (unsigned long long)h);
+    return S_OK;
+}
+
+// device #39 CreateQueryHeap(desc {type, count, nodeMask}, riid, &heap) - same as PC (game+0x2481b2b)
+HRESULT WINAPI Device_CreateQueryHeap(void* self, const D3D12_QUERY_HEAP_DESC* desc, REFIID, void** out) {
+    if (!out || !desc) return E_POINTER;
+    *out = nullptr;
+    D3D12_QUERY_HEAP_DESC pc = *desc;
+    pc.NodeMask = 0;
+    ID3D12QueryHeap* heap = nullptr;
+    HRESULT hr = data<DeviceData>(self)->real->CreateQueryHeap(&pc, __uuidof(ID3D12QueryHeap), (void**)&heap);
+    lh::log("device #39 CreateQueryHeap(type %d, count %u) -> 0x%08lX", (int)desc->Type, desc->Count, (unsigned long)hr);
+    return FAILED(hr) ? hr : wrap<UnknownData>("ID3D12QueryHeap (Xbox)", g_sigVt, heap, out);
 }
 
 // device #15 GetDescriptorHandleIncrementSize(type) - PC values. The game asks for types 0-4;
@@ -383,7 +423,10 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         vt[15] = (void*)&Device_GetDescriptorHandleIncrementSize;
         vt[41] = (void*)&Device_CreateCommandSignature;
         vt[73] = (void*)&Device_CreateCommandListX;
-        vt[79] = (void*)&Device_Xbox79;
+        vt[78] = (void*)&Device_SetFrameIntervalX;
+        vt[74] = (void*)&Device_RegisterPagePoolX;
+        vt[39] = (void*)&Device_CreateQueryHeap;
+        vt[79] = (void*)&Device_ScheduleFrameEventX;
         void* obj = lh::make_probe_object("ID3D12Device (Xbox)", vt, sizeof(DeviceData));
         if (obj) data<DeviceData>(obj)->real = create_pc_device();
         return obj;
