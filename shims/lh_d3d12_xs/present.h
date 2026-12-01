@@ -6,8 +6,14 @@
 // (VIctory crates/victory-gpu/src/queue.rs Plane / RetailPlane, 72 bytes a plane). Plane 0's
 // first resource is the frame.
 //
-// Lockhart keeps a DXGI flip-model swap chain on the game's own window (the top-level visible
-// window of this process), sized and formatted like that resource (the window stretches it),
+// The game's own window ("Americas") never pumps messages on PC (on the console nothing needs
+// it), so anything that sends it a message from another thread - GetWindowText, DXGI swap-chain
+// creation - blocks forever; the render thread then stalls and the game's watchdog crashes on
+// purpose after 30 s (game+0x2215c35, a write to address 0). So Lockhart shows frames in a
+// window of its own, run by its own thread with a message loop, and hides the game's window
+// (ShowWindowAsync only posts). Closing Lockhart's window ends the game.
+// Lockhart keeps a DXGI flip-model swap chain on that window, sized and formatted like the
+// frame resource (the window stretches it),
 // and per present copies the resource into the current swap-chain buffer on the same queue,
 // then presents. The game's resources live in COMMON state on the PC side (its barriers are not
 // replayed yet), from which a texture is promoted to COPY_SOURCE implicitly.
@@ -30,16 +36,78 @@ struct Presenter {
 Presenter g_present;
 SRWLOCK g_presentLock = SRWLOCK_INIT;
 
-BOOL CALLBACK present_find_window(HWND h, LPARAM p) {
+BOOL CALLBACK present_hide_game_windows(HWND h, LPARAM own) {
     DWORD pid = 0;
     GetWindowThreadProcessId(h, &pid);
-    if (pid != GetCurrentProcessId() || !IsWindowVisible(h) || GetWindow(h, GW_OWNER)) return TRUE;
-    HWND* best = (HWND*)p;
-    RECT r{}, b{};
-    GetClientRect(h, &r);
-    if (*best) GetClientRect(*best, &b);
-    if (!*best || (LONG64)(r.right - r.left) * (r.bottom - r.top) > (LONG64)(b.right - b.left) * (b.bottom - b.top)) *best = h;
+    if (pid == GetCurrentProcessId() && h != (HWND)own && IsWindowVisible(h) && !GetWindow(h, GW_OWNER)) {
+        wchar_t title[128] = L"";
+        InternalGetWindowText(h, title, 128);  // reads the title without sending a message
+        lh::log("present: hiding the game's own window %p \"%ls\" (it does not answer messages on PC)", (void*)h, title);
+        ShowWindowAsync(h, SW_HIDE);
+    }
     return TRUE;
+}
+
+LRESULT CALLBACK present_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    switch (msg) {
+        case WM_CLOSE:
+            lh::log("present: window closed - ending the game");
+            TerminateProcess(GetCurrentProcess(), 0);
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;  // the swap chain paints everything
+    }
+    return DefWindowProcW(h, msg, w, l);
+}
+
+// Lockhart's window, made on its own thread so it always answers messages.
+HWND present_window(UINT width, UINT height) {
+    static HWND hwnd = [&] {
+        struct Start { UINT w, h; HANDLE ready; HWND out; } st{width, height, CreateEventW(nullptr, TRUE, FALSE, nullptr), nullptr};
+        HANDLE t = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+            Start* st = (Start*)p;
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = present_wndproc;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
+            wc.lpszClassName = L"LockhartGameWindow";
+            RegisterClassExW(&wc);
+            // 1280x720 client area (or the frame's, if smaller), centred on the primary screen.
+            UINT cw = st->w < 1280 ? st->w : 1280, ch = st->w ? (UINT)((uint64_t)cw * st->h / st->w) : 720;
+            RECT r{0, 0, (LONG)cw, (LONG)ch};
+            AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+            int ww = r.right - r.left, wh = r.bottom - r.top;
+            int x = (GetSystemMetrics(SM_CXSCREEN) - ww) / 2, y = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
+            st->out = CreateWindowExW(0, wc.lpszClassName, L"GTA VI - Lockhart", WS_OVERLAPPEDWINDOW, x > 0 ? x : 0, y > 0 ? y : 0,
+                                      ww, wh, nullptr, nullptr, wc.hInstance, nullptr);
+            if (st->out) {
+                ShowWindow(st->out, SW_SHOW);
+                SetForegroundWindow(st->out);
+            }
+            SetEvent(st->ready);
+            if (!st->out) return 1;
+            MSG m;
+            while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            return 0;
+        }, &st, 0, nullptr);
+        if (t) {
+            WaitForSingleObject(st.ready, 5000);
+            CloseHandle(t);
+        }
+        CloseHandle(st.ready);
+        if (st.out) {
+            lh::log("present: Lockhart window %p (game frames are shown here)", (void*)st.out);
+            EnumWindows(present_hide_game_windows, (LPARAM)st.out);
+        } else {
+            lh::log("present: could not create Lockhart's window (error %lu)", GetLastError());
+        }
+        return st.out;
+    }();
+    return hwnd;
 }
 
 DXGI_FORMAT present_format(DXGI_FORMAT f) {
@@ -73,15 +141,12 @@ void present_release(Presenter& p) {
 
 // Returns false (and logs once per reason) when this frame can't be shown.
 bool present_setup(Presenter& p, ID3D12CommandQueue* queue, const D3D12_RESOURCE_DESC& d, DXGI_FORMAT f) {
-    if (!p.hwnd || !IsWindow(p.hwnd)) {
-        HWND h = nullptr;
-        EnumWindows(present_find_window, (LPARAM)&h);
-        if (!h) return false;
-        if (p.swap) present_release(p);
-        p.hwnd = h;
-        char title[128] = "";
-        GetWindowTextA(h, title, sizeof(title));
-        lh::log("present: showing frames in the game's window %p \"%s\"", (void*)h, title);
+    if (!p.hwnd) {
+        p.hwnd = present_window((UINT)d.Width, d.Height);
+        if (!p.hwnd) {
+            p.broken = true;
+            return false;
+        }
     }
     ID3D12Device* dev = g_pcDevice;
     if (!dev) return false;
