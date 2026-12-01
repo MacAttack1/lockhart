@@ -18,6 +18,7 @@
 #include <map>
 #include <vector>
 #include <cstdio>
+#include <cstring>
 
 namespace {
 
@@ -1068,6 +1069,44 @@ uint64_t WINAPI Device_Ignored(void*, uint64_t a, uint64_t b, uint64_t c) {
     return 0;
 }
 
+// device #61 (Xbox): CreateSampler with the Xbox sampler desc (0x54+ bytes, not the PC layout),
+// written into the game's sampler descriptor memory (game+0x1412b9800, then copied to a shadow
+// heap with #24). Built at game+0x1412b96b0 from the game's packed sampler state:
+//   +0x04/+0x08  0/1 flags     +0x0c/+0x10  values that look like address modes
+//   +0x14        from an anisotropy table      +0x18/+0x1c/+0x20  three small enums (bytes)
+//   +0x24        two floats (LOD range?)       +0x30  float (LOD bias?)
+//   +0x34        5-bit value (comparison?)     +0x40  anisotropy count   +0x44  4 floats (border)
+// The exact Xbox layout is not public; Lockhart builds a reasonable PC sampler from the fields
+// it can recognise and logs the raw bytes of the first ones so the mapping can be refined.
+static float fclamp(float v, float lo, float hi, float dflt) { return (v == v && v >= lo && v <= hi) ? v : dflt; }
+void WINAPI Device_CreateSamplerX(void* self, const uint8_t* x, uint64_t dest) {
+    static volatile LONG n = 0;
+    if (x && InterlockedIncrement(&n) <= 40) {
+        char hex[0x58 * 2 + 1];
+        for (int i = 0; i < 0x58; i++) snprintf(hex + i * 2, 3, "%02x", x[i]);
+        lh::log("device #61 CreateSamplerX(dest 0x%llx) raw %s", dest, hex);
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    if (!x || !dest_ok(dest, h, "sampler (#61)")) return;
+    auto u32 = [&](int o) { uint32_t v; memcpy(&v, x + o, 4); return v; };
+    auto f32 = [&](int o) { float v; memcpy(&v, x + o, 4); return v; };
+    auto addr = [](uint32_t m) { return (m >= 1 && m <= 5) ? (D3D12_TEXTURE_ADDRESS_MODE)m : D3D12_TEXTURE_ADDRESS_MODE_WRAP; };
+    D3D12_SAMPLER_DESC d = {};
+    UINT aniso = u32(0x40);
+    aniso = aniso < 1 ? 1 : aniso > 16 ? 16 : aniso;
+    d.Filter = aniso > 1 ? D3D12_FILTER_ANISOTROPIC : D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    d.MaxAnisotropy = aniso;
+    d.AddressU = addr(u32(0x0c));
+    d.AddressV = addr(u32(0x10));
+    d.AddressW = addr(u32(0x10));
+    d.MipLODBias = fclamp(f32(0x30), -16.f, 15.99f, 0.f);
+    d.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    d.MinLOD = fclamp(f32(0x24), 0.f, 1000.f, 0.f);
+    d.MaxLOD = fclamp(f32(0x28), d.MinLOD, 3.4e38f, 3.4e38f);
+    for (int i = 0; i < 4; i++) d.BorderColor[i] = fclamp(f32(0x44 + 4 * i), -1e6f, 1e6f, 0.f);
+    data<DeviceData>(self)->real->CreateSampler(&d, h);
+}
+
 // device #16 CreateRootSignature(nodeMask, blob, size, riid, &root). The blob comes from the
 // game's compiled shaders; PC accepts standard serialized root signatures. Logged either way.
 HRESULT WINAPI Device_CreateRootSignature(void* self, UINT, const void* blob, SIZE_T size, REFIID, void** out) {
@@ -1168,6 +1207,7 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         vt[24] = (void*)&Device_CopyDescriptorsSimple;
         vt[70] = (void*)&Device_CreateShaderResourceViewAtAddress;
         vt[25] = (void*)&Device_GetResourceAllocationInfo;
+        vt[61] = (void*)&Device_CreateSamplerX;
         vt[4] = (void*)&Device_SetPrivateData;
         vt[27] = (void*)&Device_CreateCommittedResource;
         vt[127] = (void*)&Device_CreateCommittedResource3X;
