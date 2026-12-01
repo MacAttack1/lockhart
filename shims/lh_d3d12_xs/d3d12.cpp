@@ -1555,8 +1555,9 @@ ID3DBlob* patch_root_signature(const void* blob, SIZE_T size) {
     ID3D12VersionedRootSignatureDeserializer* d = nullptr;
     if (FAILED(deser(blob, size, __uuidof(ID3D12VersionedRootSignatureDeserializer), (void**)&d))) return nullptr;
     ID3DBlob* out = nullptr;
-    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* v = nullptr;
-    if (SUCCEEDED(d->GetUnconvertedRootSignatureDesc(&v)) && v) {
+    // (returns the desc directly, no HRESULT)
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* v = d->GetUnconvertedRootSignatureDesc();
+    if (v) {
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC copy = *v;
         bool changed = false;
         if (copy.Version == D3D_ROOT_SIGNATURE_VERSION_1_0) {
