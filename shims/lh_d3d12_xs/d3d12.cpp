@@ -2158,19 +2158,26 @@ void log_bytes(const char* what, const void* p, size_t n) {
 // device #57 (Xbox): another pipeline-state creation (riid IID_ID3D12PipelineState), from
 // game+0x142477552 with the desc at cache entry +0x40 (first field set just before the call).
 // Layout not identified yet: log it and hand back a stand-in so start-up continues.
-HRESULT WINAPI Device_CreatePipelineState57(void* self, const void* desc, REFIID, void** out) {
-    if (!out) return E_POINTER;
-    static volatile LONG n = 0;
-    LONG k = InterlockedIncrement(&n);
-    if (k <= 4) {
-        lh::log("device #57 pipeline creation #%ld (layout not identified yet) - stand-in", k);
-        log_bytes("  desc", desc, 0x80);
-    }
-    InterlockedIncrement(&g_psoStandIn);
-    void* obj = lh::make_probe_object("ID3D12PipelineState (Xbox, stand-in)", g_psoVt, sizeof(UnknownData));
-    if (!obj) return E_OUTOFMEMORY;
-    *out = obj;
-    return S_OK;
+// Identified (VIctory device.rs): #57 = 0x1c8 DeserializeGraphicsPipelineStateX and #67 = 0x218
+// DeserializeComputePipelineStateX - pipelines the game cached in the console driver's own form.
+// Refusing them (out null, E_NOTIMPL) makes the game build the pipeline from its shader
+// containers instead (#86 CreatePipelineState / #62 CreateComputePipelineStateX), which the
+// offline translations cover. Answering S_OK with a stand-in made it skip that and keep empty
+// shader programs (the crash at game+0xb5a5f8 reading a program's +0x68).
+HRESULT WINAPI Device_DeserializePipelineX(void* self, const void* desc, REFIID, void** out, int slot) {
+    if (out) *out = nullptr;
+    static volatile LONG n[2] = {0, 0};
+    LONG k = InterlockedIncrement(&n[slot == 67]);
+    if (k == 1 || (k & (k - 1)) == 0)
+        lh::log("device #%d Deserialize%sPipelineStateX #%ld - refused (E_NOTIMPL): the game builds it from its shader containers", slot,
+                slot == 67 ? "Compute" : "Graphics", k);
+    return E_NOTIMPL;
+}
+HRESULT WINAPI Device_CreatePipelineState57(void* self, const void* desc, REFIID riid, void** out) {
+    return Device_DeserializePipelineX(self, desc, riid, out, 57);
+}
+HRESULT WINAPI Device_DeserializeCompute67(void* self, const void* desc, REFIID riid, void** out) {
+    return Device_DeserializePipelineX(self, desc, riid, out, 67);
 }
 
 // device #108: GetResourceAllocationInfo1(visibleMask, count, descs, D3D12_RESOURCE_ALLOCATION_INFO1* perDesc)
@@ -2201,6 +2208,14 @@ D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Device_GetResourceAllocationInfo1(D3D12_R
 // desc lives in the game's pipeline cache entry with the root signature written into its first
 // field just before the call - the D3D12_COMPUTE_PIPELINE_STATE_DESC layout {root signature,
 // CS bytecode, node mask, cached PSO, flags}. Called from many worker threads at once.
+HRESULT WINAPI Device_CreateComputePipelineState(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* x, REFIID, void** out);
+// device #62 (Xbox, 0x1f0): CreateComputePipelineStateX(desc, extension count, extensions, riid,
+// out) - the plain compute description {root signature, CS bytecode, ...} plus console shader
+// settings (ignored, as VIctory does).
+HRESULT WINAPI Device_CreateComputePipelineStateX(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* x, UINT, const void*, REFIID riid,
+                                                  void** out) {
+    return Device_CreateComputePipelineState(self, x, riid, out);
+}
 HRESULT WINAPI Device_CreateComputePipelineState(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* x, REFIID, void** out) {
     if (!out || !x) return E_POINTER;
     *out = nullptr;
@@ -2231,7 +2246,7 @@ HRESULT WINAPI Device_CreateComputePipelineState(void* self, const D3D12_COMPUTE
     pc.pRootSignature = (ID3D12RootSignature*)realRoot;
     bool dxil = false;
     if (verbose) {
-        lh::log("device #67 CreateComputePipelineState #%ld (root signature %p, CS %p, %zu bytes, flags 0x%x)", index,
+        lh::log("device #62 CreateComputePipelineStateX #%ld (root signature %p, CS %p, %zu bytes, flags 0x%x)", index,
                 x->pRootSignature, x->CS.pShaderBytecode, (size_t)x->CS.BytecodeLength, (unsigned)x->Flags);
         describe_shader("CS", x->CS.pShaderBytecode, x->CS.BytecodeLength, true, &dxil);
     }
@@ -2500,7 +2515,8 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         vt[25] = (void*)&Device_GetResourceAllocationInfo;
         vt[61] = (void*)&Device_CreateSamplerX;
         vt[86] = (void*)&Device_CreatePipelineState;
-        vt[67] = (void*)&Device_CreateComputePipelineState;
+        vt[62] = (void*)&Device_CreateComputePipelineStateX;
+        vt[67] = (void*)&Device_DeserializeCompute67;
         vt[57] = (void*)&Device_CreatePipelineState57;
         vt[108] = (void*)&Device_GetResourceAllocationInfo1;
         g_psoVt = lh::probe_vtable_copy();
