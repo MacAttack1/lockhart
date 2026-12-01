@@ -13,9 +13,12 @@
 //     them, and the game's hooks fall back to XMemAllocDefault/XMemFreeDefault.
 //
 // PC emulation:
-//   * Each XMemAllocatePhysicalPages call creates one pagefile-backed section; a "PFN" is
-//     (section id << 20 | 64 KB page index). Consecutive PFNs = contiguous memory, so 2 MB
-//     clusters (32 consecutive pages) work naturally.
+//   * Physical pages live in pagefile-backed sections. Each section owns a range of a global
+//     64 KB page-number space; a PFN is that page number << 4, i.e. counted in 4 KB units like
+//     the console's (a 64 KB page's PFN is a multiple of 16). The game relies on this: it packs
+//     PFN >> 4 into 21-bit fields (all ones = empty) and rebuilds the PFN with << 4 when it maps
+//     pages (game+0xe6c358 / game+0xf2cbc1), so page numbers must stay below 0x1FFFFF.
+//     Consecutive pages = contiguous memory, so 2 MB clusters (32 pages) work naturally.
 //   * Mappable reservations are Windows placeholders (VirtualAlloc2 + MEM_RESERVE_PLACEHOLDER)
 //     split into 64 KB slots; mapping a page = MapViewOfFile3 into a slot. This is exactly how
 //     Windows lets one piece of memory appear at several addresses.
@@ -99,12 +102,24 @@ struct Section {
 // (d3d12 device #133 opens a GPU heap per section). Requests bigger than a chunk get their own.
 constexpr uint64_t kChunkPages = 8192;  // 512 MB
 std::map<uint64_t, Section> g_sections;
-uint64_t g_nextSection = 1;
+uint64_t g_nextSection = 1;  // next free 64 KB page number (0 stays unused: PFN 0 means "unmap")
 uint64_t g_physBytes = 0, g_physPeak = 0;
 
-inline uint64_t pfn_make(uint64_t id, uint64_t idx) { return (id << 20) | idx; }
-inline uint64_t pfn_section(uint64_t pfn) { return pfn >> 20; }
-inline uint64_t pfn_index(uint64_t pfn) { return pfn & 0xFFFFF; }
+// g_sections is keyed by the section's first 64 KB page number.
+constexpr uint64_t kPfnStep = kPage / 4096;  // PFN units per 64 KB page (16)
+constexpr uint64_t kPageNumberLimit = 0x1FFFFF;  // the game's 21-bit field; all ones = empty
+inline uint64_t pfn_make(uint64_t base, uint64_t idx) { return (base + idx) * kPfnStep; }
+inline uint64_t pfn_section(uint64_t pfn) {  // key of the section holding this PFN, or UINT64_MAX
+    const uint64_t g = pfn / kPfnStep;
+    auto it = g_sections.upper_bound(g);
+    if (it == g_sections.begin()) return UINT64_MAX;
+    --it;
+    return g < it->first + it->second.pages ? it->first : UINT64_MAX;
+}
+inline uint64_t pfn_index(uint64_t pfn) {
+    const uint64_t s = pfn_section(pfn);
+    return s == UINT64_MAX ? UINT64_MAX : pfn / kPfnStep - s;
+}
 
 // ---- mappable reservations
 enum Slot : uint8_t { Placeholder, View, Private };
@@ -419,7 +434,23 @@ extern "C" BOOL WINAPI lh_XMemAllocatePhysicalPages(ULONGLONG flags, ULONG_PTR* 
             *count = 0;
             return FALSE;
         }
-        id = g_nextSection++;
+        // Page numbers for the new section: after the last one, or (once that space is used up)
+        // the lowest gap left by freed big sections.
+        id = g_nextSection;
+        if (id + pagesNew > kPageNumberLimit) {
+            id = 1;
+            for (auto& [b, other] : g_sections) {
+                if (id + pagesNew <= b) break;
+                id = std::max(id, b + other.pages);
+            }
+        }
+        if (id + pagesNew > kPageNumberLimit) {
+            lh::log("XMemAllocatePhysicalPages: out of page numbers for %llu pages", (unsigned long long)pagesNew);
+            CloseHandle(h);
+            *count = 0;
+            return FALSE;
+        }
+        g_nextSection = std::max(g_nextSection, id + pagesNew);
         Section sec{h, pagesNew, 0};
         sec.used.assign(pagesNew, 0);
         g_sections[id] = std::move(sec);
@@ -516,7 +547,7 @@ extern "C" void* WINAPI lh_XMemMapPhysicalPages(void* va, ULONG_PTR count, ULONG
                 SetLastError(ERROR_INVALID_PARAMETER);
                 return nullptr;
             }
-            bool ok = pages ? slot_map(*r, (size_t)slot, pages[i] + k) : slot_to_placeholder(*r, (size_t)slot);
+            bool ok = pages ? slot_map(*r, (size_t)slot, pages[i] + k * kPfnStep) : slot_to_placeholder(*r, (size_t)slot);
             if (!ok) return nullptr;
         }
     }
@@ -560,7 +591,7 @@ extern "C" BOOL WINAPI lh_LockhartLookup(const void* va, HANDLE* section, uint64
     if (s == g_sections.end()) return FALSE;
     uint64_t within = (uint64_t)(((const uint8_t*)va - r->base) % kPage);
     size_t j = i + 1;
-    while (j < r->slots.size() && r->slots[j] == View && r->pfns[j] == pfn + (j - i)) j++;
+    while (j < r->slots.size() && r->slots[j] == View && r->pfns[j] == pfn + (j - i) * kPfnStep) j++;
     if (section) *section = s->second.handle;
     if (offset) *offset = pfn_index(pfn) * kPage + within;
     if (sectionSize) *sectionSize = s->second.pages * kPage;
@@ -617,7 +648,7 @@ extern "C" void WINAPI lh_LockhartDescribe(const void* va, uint64_t bytes) {
         size_t j = i + 1;
         uint64_t p = r->pfns.size() > i ? r->pfns[i] : 0;
         if (r->slots[i] == View)
-            while (j < last && r->slots[j] == View && r->pfns[j] == p + (j - i)) j++;
+            while (j < last && r->slots[j] == View && r->pfns[j] == p + (j - i) * kPfnStep) j++;
         else
             while (j < last && r->slots[j] == r->slots[i] && r->slots[j] != View) j++;
         if (r->slots[i] == View)

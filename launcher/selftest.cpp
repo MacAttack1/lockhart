@@ -129,10 +129,19 @@ void test_xmem(HMODULE x) {
         ULONG_PTR more[8];
         ULONG_PTR mc = 8;
         bool next = PAlloc(0x280, &mc, more) && mc == 8;
-        result(next && more[0] == pages[63] + 1, "next allocation continues right after the previous one");
+        result(next && more[0] == pages[63] + 16, "next allocation continues right after the previous one");
         if (next) PFree(mc, more);
     }
 
+    {   // The game keeps PFN >> 4 in 21-bit fields and maps PFN = field << 4 (game+0xe6c358).
+        bool fits = true;
+        for (ULONG_PTR i = 0; i < count; i++) {
+            ULONG_PTR packed = (pages[i] >> 4) & 0x1FFFFF;
+            if ((pages[i] & 0xF) || packed == 0x1FFFFF || (packed << 4) != pages[i] || !pages[i]) fits = false;
+            if (i && pages[i] == pages[i - 1]) fits = false;
+        }
+        result(fits, "PFNs are 4 KB-unit, distinct and survive the game's 21-bit packing");
+    }
     result(Map(cpu, 64, pages) == cpu, "map pages into CPU view");
     result(Map(gpu, 64, pages) == gpu, "map same pages into GPU view");
 
