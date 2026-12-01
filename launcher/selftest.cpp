@@ -13,6 +13,7 @@
 #include <windows.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 namespace {
@@ -175,6 +176,85 @@ void test_http(HMODULE h) {
     result(close(call) == S_OK, "HCHttpCallCloseHandle");
 }
 
+#include "selftest_data.inc"
+
+// DirectStorage: drives the replacement exactly the way the game does (slot numbers from its call sites).
+void test_dstorage(HMODULE d) {
+    typedef HRESULT(WINAPI * GetFactoryFn)(const void*, void**);
+    auto getFactory = (GetFactoryFn)GetProcAddress(d, "DStorageGetFactory");
+    result(getFactory != nullptr, "XCRDAPI.dll export DStorageGetFactory");
+    if (!getFactory) return;
+    void* factory = nullptr;
+    result(getFactory(nullptr, &factory) == S_OK && factory, "DStorageGetFactory");
+    if (!factory) return;
+    auto vt = [](void* o) { return *(void***)o; };
+
+    // A test file: 4 KB of padding, the plain text, then its zlib-compressed form.
+    wchar_t tmp[MAX_PATH], path[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    GetTempFileNameW(tmp, L"lhd", 0, path);
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    std::string pad(4096, 'x');
+    DWORD w;
+    WriteFile(h, pad.data(), (DWORD)pad.size(), &w, nullptr);
+    WriteFile(h, kPlain, sizeof(kPlain), &w, nullptr);
+    WriteFile(h, kZlib, sizeof(kZlib), &w, nullptr);
+    CloseHandle(h);
+
+    typedef HRESULT(WINAPI * OpenFileFn)(void*, const wchar_t*, const void*, void**);
+    typedef HRESULT(WINAPI * CreateStatusFn)(void*, uint32_t, const char*, const void*, void**);
+    typedef HRESULT(WINAPI * CreateQueueFn)(void*, const void*, const void*, void**);
+    void* file = nullptr;
+    result(((OpenFileFn)vt(factory)[4])(factory, path, nullptr, &file) == S_OK && file, "factory #4 OpenFile");
+    void* status = nullptr;
+    result(((CreateStatusFn)vt(factory)[5])(factory, 2, "selftest", nullptr, &status) == S_OK && status,
+           "factory #5 CreateStatusArray");
+    struct { uint64_t type; uint16_t cap; int8_t prio; uint8_t pad[5]; const char* name; uint64_t extra; } qd{0, 64, 0, {}, "selftest", 1};
+    void* queue = nullptr;
+    result(((CreateQueueFn)vt(factory)[10])(factory, &qd, nullptr, &queue) == S_OK && queue, "factory #10 CreateQueue");
+    if (!file || !status || !queue) return;
+
+    struct Req { uint64_t options; uint8_t* dest; uint64_t r10; uint32_t destSize, r1c; void* source; uint64_t offset; uint32_t srcSize, r34; uint64_t r38; };
+    static_assert(sizeof(Req) == 0x40, "request");
+    typedef void(WINAPI * EnqueueFn)(void*, const Req*);
+    typedef void(WINAPI * EnqueueStatusFn)(void*, void*, uint32_t);
+    typedef bool(WINAPI * IsCompleteFn)(void*, uint32_t);
+    typedef HRESULT(WINAPI * GetHrFn)(void*, uint32_t);
+    auto enqueue = (EnqueueFn)vt(queue)[3];
+    auto enqueueStatus = (EnqueueStatusFn)vt(queue)[4];
+
+    std::string a(sizeof(kPlain), '\0'), b(sizeof(kPlain), '\0'), c(sizeof(kPlain), '\0');
+    Req r1{0, (uint8_t*)a.data(), 0, (uint32_t)sizeof(kPlain), 0, file, 4096, (uint32_t)sizeof(kPlain), 0, 0};
+    Req r2{1, (uint8_t*)b.data(), 0, (uint32_t)sizeof(kPlain), 0, file, 4096 + sizeof(kPlain), (uint32_t)sizeof(kZlib), 0, 0};
+    Req r3{1 | 0x400000, (uint8_t*)c.data(), 0, (uint32_t)sizeof(kPlain), 0, (void*)kZlib, 0, (uint32_t)sizeof(kZlib), 0, 0};
+    enqueue(queue, &r1);
+    enqueue(queue, &r2);
+    enqueue(queue, &r3);
+    enqueueStatus(queue, status, 0);
+    ((void(WINAPI*)(void*))vt(queue)[6])(queue);  // Submit
+    result(((IsCompleteFn)vt(status)[3])(status, 0), "status #3 IsComplete");
+    result(((GetHrFn)vt(status)[4])(status, 0) == S_OK, "status #4 GetHResult is S_OK");
+    result(memcmp(a.data(), kPlain, sizeof(kPlain)) == 0, "uncompressed file read at offset");
+    result(memcmp(b.data(), kPlain, sizeof(kPlain)) == 0, "zlib-compressed file read");
+    result(memcmp(c.data(), kPlain, sizeof(kPlain)) == 0, "zlib-compressed memory source");
+
+    // A corrupt compressed request must report an error, not crash.
+    unsigned char junk[64];
+    memset(junk, 0xAB, sizeof(junk));
+    Req bad{1 | 0x400000, (uint8_t*)c.data(), 0, (uint32_t)sizeof(kPlain), 0, junk, 0, sizeof(junk), 0, 0};
+    enqueue(queue, &bad);
+    enqueueStatus(queue, status, 1);
+    result(((GetHrFn)vt(status)[4])(status, 1) < 0, "corrupt data reports an error");
+
+    BY_HANDLE_FILE_INFORMATION info{};
+    result(((HRESULT(WINAPI*)(void*, BY_HANDLE_FILE_INFORMATION*))vt(file)[4])(file, &info) == S_OK &&
+               info.nFileSizeLow == 4096 + sizeof(kPlain) + sizeof(kZlib),
+           "file #4 GetFileInformation");
+    ((void(WINAPI*)(void*))vt(file)[3])(file);   // Close
+    ((void(WINAPI*)(void*))vt(queue)[8])(queue);  // Close
+    DeleteFileW(path);
+}
+
 }  // namespace
 
 int selftest(const std::wstring& shim_dir) {
@@ -187,6 +267,10 @@ int selftest(const std::wstring& shim_dir) {
     HMODULE h = LoadLibraryW(hp.c_str());
     result(h != nullptr, "load shims\\libHttpClient.GDK.dll");
     if (h) test_http(h);
+    std::wstring dp = shim_dir + L"\\XCRDAPI.dll";
+    HMODULE d = LoadLibraryW(dp.c_str());
+    result(d != nullptr, "load shims\\XCRDAPI.dll");
+    if (d) test_dstorage(d);
     wprintf(L"\n%d passed, %d failed. Details are in lockhart.log next to lockhart.exe.\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

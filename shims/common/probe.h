@@ -12,6 +12,7 @@
 // The object reserves 0x200 zeroed bytes after the vtable pointer: Xbox graphics objects
 // (IGraphicsUnknown) keep their reference count inline and the game updates it directly.
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 namespace lh {
@@ -23,5 +24,13 @@ struct ProbeRule {
 };
 
 void* make_probe(const char* interface_name, const ProbeRule* rules = nullptr, int rule_count = 0);
+
+// Partly implemented interfaces: start from a fresh copy of the probe vtable (every slot logs and
+// stops), overwrite the slots you implement, and create objects that carry `extra_bytes` of your
+// own state (reachable with probe_data). Slots 0-2 still behave as described above unless replaced.
+constexpr int kProbeSlots = 512;
+void** probe_vtable_copy();
+void* make_probe_object(const char* interface_name, void** vtable, std::size_t extra_bytes);
+void* probe_data(void* object);
 
 }  // namespace lh

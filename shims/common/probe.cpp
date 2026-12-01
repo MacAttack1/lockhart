@@ -1,6 +1,8 @@
 #include "probe.h"
 #include "stub_runtime.h"
 #include "../../common/crashlog.h"
+#include <cstddef>
+#include <cstring>
 #include <utility>
 
 namespace lh {
@@ -15,6 +17,7 @@ struct ProbeObject {
     const ProbeRule* rules;
     int rule_count;
     volatile LONG rule_logged[32];
+    alignas(16) uint8_t extra[1];  // implementation state for make_probe_object
 };
 
 uint64_t probe_call(ProbeObject* self, int index, uint64_t a1, uint64_t a2, uint64_t a3, void* caller) {
@@ -75,6 +78,23 @@ void** vtable() {
 }
 
 }  // namespace
+
+void** probe_vtable_copy() {
+    void** v = (void**)VirtualAlloc(nullptr, sizeof(void*) * kSlots, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (v) memcpy(v, vtable(), sizeof(void*) * kSlots);
+    return v;
+}
+
+void* make_probe_object(const char* name, void** vt, size_t extra_bytes) {
+    size_t size = offsetof(ProbeObject, extra) + extra_bytes;
+    auto p = (ProbeObject*)VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!p) return nullptr;
+    p->vtbl = vt;
+    p->name = name;
+    return p;
+}
+
+void* probe_data(void* object) { return ((ProbeObject*)object)->extra; }
 
 void* make_probe(const char* name, const ProbeRule* rules, int rule_count) {
     auto p = (ProbeObject*)VirtualAlloc(nullptr, sizeof(ProbeObject), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
