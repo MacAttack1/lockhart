@@ -17,6 +17,7 @@
 #include "vsh.h"
 #include <d3d12.h>
 #include <dxgi1_2.h>
+#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
@@ -730,6 +731,80 @@ HRESULT WINAPI Device_QueryInterface(void* self, REFIID riid, void** out) {
 // gets a heap over that same section (ID3D12Device3::OpenExistingHeapFromFileMapping) and the
 // resource is placed at the matching offset. GPU and game then share the bytes, as on Xbox.
 // Such heaps live in system memory (correct first; hot resources can move to VRAM later).
+// ---- formats: what PC D3D12 accepts where the console is lenient --------------------------
+// The console lets a view reinterpret a texture in any format of the same size (the debug layer
+// removed the device for an R9G9B9E5 view of an R32_UINT texture); PC only allows formats of the
+// texture's own family. And PC only lets shaders read a depth texture created typeless.
+// So, as VIctory does (resource.rs DEPTH_FORMATS, descriptor::host::fits):
+//   * depth textures shaders may read are created typeless,
+//   * a view in another family than its texture is made in the texture's format (logged once),
+//   * views of those typeless textures get the format they need (depth for DSVs, a readable
+//     colour format for SRVs), also when the game passes no description.
+UINT format_family(UINT f) {
+    struct R { UINT lo, hi, family; };
+    static const R kFam[] = {{1, 4, 1},    {5, 8, 5},    {9, 14, 9},   {15, 18, 15}, {19, 22, 19}, {23, 25, 23},
+                             {27, 32, 27}, {33, 38, 33}, {39, 43, 39}, {44, 47, 44}, {48, 52, 48}, {53, 59, 53},
+                             {60, 64, 60}, {70, 72, 70}, {73, 75, 73}, {76, 78, 76}, {79, 81, 79}, {82, 84, 82},
+                             {87, 87, 90}, {88, 88, 92}, {90, 91, 90}, {92, 93, 92}, {94, 96, 94}, {97, 99, 97}};
+    for (const R& r : kFam)
+        if (f >= r.lo && f <= r.hi) return r.family;
+    return f;
+}
+bool is_typeless(UINT f) {
+    static const UINT kTypeless[] = {1, 5, 9, 15, 19, 23, 27, 33, 39, 44, 48, 53, 60, 70, 73, 76, 79, 82, 90, 92, 94, 97};
+    for (UINT t : kTypeless)
+        if (f == t) return true;
+    return false;
+}
+// depth format -> (typeless family, readable SRV format)
+struct DepthFormat { UINT depth, typeless, readable; };
+const DepthFormat kDepth[] = {{20, 19, 21}, {40, 39, 41}, {45, 44, 46}, {55, 53, 56}};
+const DepthFormat* depth_by_depth(UINT f) {
+    for (const auto& d : kDepth)
+        if (d.depth == f) return &d;
+    return nullptr;
+}
+const DepthFormat* depth_by_typeless(UINT f) {
+    for (const auto& d : kDepth)
+        if (d.typeless == f) return &d;
+    return nullptr;
+}
+// The description a texture is created with on PC (every creation path and size query).
+void host_texture_desc(D3D12_RESOURCE_DESC& d) {
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return;
+    // Xbox swizzle modes (0x100 | mode) and the 64 KB swizzles PC drivers rarely support.
+    if (d.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN) d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !(d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+        if (const DepthFormat* df = depth_by_depth((UINT)d.Format)) d.Format = (DXGI_FORMAT)df->typeless;
+}
+void note_format_fix(const char* kind, UINT view, UINT own, UINT used) {
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static std::vector<uint64_t>* seen = new std::vector<uint64_t>;
+    uint64_t key = ((uint64_t)view << 32) | (own << 8) | (uint64_t)(kind[0]);
+    AcquireSRWLockExclusive(&lock);
+    bool first = seen->size() < 256 && std::find(seen->begin(), seen->end(), key) == seen->end();
+    if (first) seen->push_back(key);
+    ReleaseSRWLockExclusive(&lock);
+    if (first) lh::log("  %s view format %u on a texture of format %u: PC needs %u (console reinterpretation)", kind, view, own, used);
+}
+// The format a view of `r` must use. kind: 'S' SRV, 'U' UAV, 'R' RTV, 'D' DSV.
+UINT host_view_format(ID3D12Resource* r, UINT view, char kind) {
+    if (!r) return view;
+    D3D12_RESOURCE_DESC rd = r->GetDesc();
+    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return view;
+    const UINT own = (UINT)rd.Format;
+    if (const DepthFormat* df = depth_by_typeless(own)) {  // a depth texture we made typeless
+        UINT want = kind == 'D' ? df->depth : df->readable;
+        if (view == 0 || view == df->depth || format_family(view) != df->typeless) return want;
+        return view;  // e.g. R32_FLOAT for D32: fine
+    }
+    if (view == 0) return 0;
+    if (format_family(view) == format_family(own) && !(view == own && is_typeless(view) && kind != 'D')) return view;
+    UINT used = is_typeless(own) ? view : own;
+    if (used != view) note_format_fix(kind == 'S' ? "SRV" : kind == 'U' ? "UAV" : kind == 'R' ? "RTV" : "DSV", view, own, used);
+    return used;
+}
+
 struct ResourceData {
     ID3D12Resource* real;
     uint64_t xboxAddress;  // what the game believes is the resource's GPU address
@@ -834,6 +909,11 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
     D3D12_RESOURCE_DESC pc = *desc;
     pc.Alignment = 0;
     pc.Flags = (D3D12_RESOURCE_FLAGS)((pc.Flags & 0x7F) | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);  // = pc_resource_desc for buffers
+    host_texture_desc(pc);
+    // Cross-adapter (shared section) heaps only take row-major textures; a swizzled texture is
+    // sized as an ordinary one and, if it cannot be placed, gets separate memory below.
+    if (pc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags & ~D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
     D3D12_RESOURCE_ALLOCATION_INFO info = dev->GetResourceAllocationInfo(0, 1, &pc);
     const char* why = nullptr;
     if (!xmem_lookup() || !xmem_lookup()((void*)address, &section, &offset, &sectionSize, &contiguous))
@@ -1074,6 +1154,22 @@ void WINAPI Device_CreateShaderResourceView(void* self, void* res, const D3D12_S
         pc = *desc;
         pc.RaytracingAccelerationStructure.Location = pc_gpu_address(desc->RaytracingAccelerationStructure.Location);
         use = &pc;
+    } else if (ID3D12Resource* r = res_real(res)) {
+        D3D12_RESOURCE_DESC rd = r->GetDesc();
+        if (!desc && depth_by_typeless((UINT)rd.Format)) {  // typeless depth: PC needs a description
+            pc = {};
+            pc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            const bool ms = rd.SampleDesc.Count > 1, arr = rd.DepthOrArraySize > 1;
+            if (ms && arr) { pc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY; pc.Texture2DMSArray.ArraySize = rd.DepthOrArraySize; }
+            else if (ms) pc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+            else if (arr) { pc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY; pc.Texture2DArray.MipLevels = (UINT)-1; pc.Texture2DArray.ArraySize = rd.DepthOrArraySize; }
+            else { pc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; pc.Texture2D.MipLevels = (UINT)-1; }
+            pc.Format = (DXGI_FORMAT)host_view_format(r, 0, 'S');
+            use = &pc;
+        } else if (desc) {
+            UINT f = host_view_format(r, (UINT)desc->Format, 'S');
+            if (f != (UINT)desc->Format) { pc = *desc; pc.Format = (DXGI_FORMAT)f; use = &pc; }
+        }
     }
     data<DeviceData>(self)->real->CreateShaderResourceView(res_real(res), use, h);
 }
@@ -1083,21 +1179,51 @@ void WINAPI Device_CreateUnorderedAccessView(void* self, void* res, void* counte
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     if (!dest_ok(dest, h, "UAV")) return;
     if (!res && !desc) return;
-    data<DeviceData>(self)->real->CreateUnorderedAccessView(res_real(res), res_real(counter), desc, h);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC pc;
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* use = desc;
+    if (desc && res) {
+        UINT f = host_view_format(res_real(res), (UINT)desc->Format, 'U');
+        if (f != (UINT)desc->Format) { pc = *desc; pc.Format = (DXGI_FORMAT)f; use = &pc; }
+    }
+    data<DeviceData>(self)->real->CreateUnorderedAccessView(res_real(res), res_real(counter), use, h);
 }
 void WINAPI Device_CreateRenderTargetView(void* self, void* res, const D3D12_RENDER_TARGET_VIEW_DESC* desc, uint64_t dest) {
     log_view("#20 CreateRenderTargetView", res, desc, desc ? sizeof(*desc) : 0, dest);
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     if (!dest_ok(dest, h, "RTV")) return;
     if (!res && !desc) return;
-    data<DeviceData>(self)->real->CreateRenderTargetView(res_real(res), desc, h);
+    D3D12_RENDER_TARGET_VIEW_DESC pc;
+    const D3D12_RENDER_TARGET_VIEW_DESC* use = desc;
+    if (desc && res) {
+        UINT f = host_view_format(res_real(res), (UINT)desc->Format, 'R');
+        if (f != (UINT)desc->Format) { pc = *desc; pc.Format = (DXGI_FORMAT)f; use = &pc; }
+    }
+    data<DeviceData>(self)->real->CreateRenderTargetView(res_real(res), use, h);
 }
 void WINAPI Device_CreateDepthStencilView(void* self, void* res, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc, uint64_t dest) {
     log_view("#21 CreateDepthStencilView", res, desc, desc ? sizeof(*desc) : 0, dest);
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     if (!dest_ok(dest, h, "DSV")) return;
     if (!res && !desc) return;
-    data<DeviceData>(self)->real->CreateDepthStencilView(res_real(res), desc, h);
+    D3D12_DEPTH_STENCIL_VIEW_DESC pc;
+    const D3D12_DEPTH_STENCIL_VIEW_DESC* use = desc;
+    if (ID3D12Resource* r = res_real(res)) {
+        D3D12_RESOURCE_DESC rd = r->GetDesc();
+        if (!desc && depth_by_typeless((UINT)rd.Format)) {  // typeless depth: PC needs a description
+            pc = {};
+            const bool ms = rd.SampleDesc.Count > 1, arr = rd.DepthOrArraySize > 1;
+            if (ms && arr) { pc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY; pc.Texture2DMSArray.ArraySize = rd.DepthOrArraySize; }
+            else if (ms) pc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+            else if (arr) { pc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY; pc.Texture2DArray.ArraySize = rd.DepthOrArraySize; }
+            else pc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            pc.Format = (DXGI_FORMAT)host_view_format(r, 0, 'D');
+            use = &pc;
+        } else if (desc) {
+            UINT f = host_view_format(r, (UINT)desc->Format, 'D');
+            if (f != (UINT)desc->Format) { pc = *desc; pc.Format = (DXGI_FORMAT)f; use = &pc; }
+        }
+    }
+    data<DeviceData>(self)->real->CreateDepthStencilView(res_real(res), use, h);
 }
 void WINAPI Device_CreateSampler(void* self, const D3D12_SAMPLER_DESC* desc, uint64_t dest) {
     log_view("#22 CreateSampler", nullptr, desc, desc ? sizeof(*desc) : 0, dest);
@@ -1193,7 +1319,7 @@ D3D12_RESOURCE_DESC pc_resource_desc(const D3D12_RESOURCE_DESC& x) {
     pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags & 0x7F);
     // Xbox textures carry a swizzle mode in Layout (0x100 | mode, see XGSuggestSwizzleMode);
     // PC lets the driver choose its own layout.
-    if (pc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && (int)pc.Layout > 3) pc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    host_texture_desc(pc);
     if (pc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
     return pc;
@@ -1248,7 +1374,7 @@ HRESULT make_committed(void* self, const D3D12_HEAP_PROPERTIES* props, UINT heap
     hp.CreationNodeMask = hp.VisibleNodeMask = 0;
     D3D12_RESOURCE_DESC rd = *desc;
     rd.Flags = (D3D12_RESOURCE_FLAGS)(rd.Flags & 0x7F);
-    if (rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && (int)rd.Layout > 3) rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    host_texture_desc(rd);
     const bool rtds = (rd.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     // Heaps that need a fixed starting state on PC.
     D3D12_RESOURCE_STATES state = hp.Type == D3D12_HEAP_TYPE_UPLOAD     ? D3D12_RESOURCE_STATE_GENERIC_READ
