@@ -16,6 +16,8 @@
 #include <d3d12.h>
 #include <dxgi1_2.h>
 #include <map>
+#include <vector>
+#include <cstdio>
 
 namespace {
 
@@ -508,6 +510,28 @@ struct ResourceData {
 };
 void** g_resourceVt;
 SRWLOCK g_heapLock = SRWLOCK_INIT;
+
+// Xbox GPU address -> PC GPU address, for every resource created at a game address. The game
+// puts its own (Xbox) addresses into views and commands; these get translated here.
+struct GpuRange { uint64_t size; uint64_t pcGpu; };
+SRWLOCK g_gpuLock = SRWLOCK_INIT;
+std::map<uint64_t, GpuRange> g_gpuRanges;
+uint64_t pc_gpu_address(uint64_t xbox) {
+    if (!xbox) return 0;
+    uint64_t r = 0;
+    AcquireSRWLockShared(&g_gpuLock);
+    auto it = g_gpuRanges.upper_bound(xbox);
+    if (it != g_gpuRanges.begin()) {
+        --it;
+        if (xbox - it->first < it->second.size) r = it->second.pcGpu + (xbox - it->first);
+    }
+    ReleaseSRWLockShared(&g_gpuLock);
+    if (!r) {
+        static volatile LONG n = 0;
+        if (InterlockedIncrement(&n) <= 20) lh::log("d3d12: GPU address 0x%llx is not inside any known resource", xbox);
+    }
+    return r;
+}
 std::map<HANDLE, ID3D12Heap*> g_sectionHeaps;
 
 typedef BOOL(WINAPI* LookupFn)(const void*, HANDLE*, uint64_t*, uint64_t*, uint64_t*);
@@ -619,6 +643,10 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
     d->real = r;
     d->xboxAddress = address;
     d->desc = *desc;
+    AcquireSRWLockExclusive(&g_gpuLock);
+    g_gpuRanges[address] = GpuRange{desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? desc->Width : info.SizeInBytes,
+                                    r->GetGPUVirtualAddress()};
+    ReleaseSRWLockExclusive(&g_gpuLock);
     *out = obj;
     return S_OK;
 }
@@ -649,7 +677,7 @@ void** g_heapVt;
 SRWLOCK g_heapTableLock = SRWLOCK_INIT;
 std::map<uint64_t, HeapData*> g_heapsByCpu;  // keyed by game-visible CPU start
 
-D3D12_CPU_DESCRIPTOR_HANDLE real_cpu_handle(uint64_t gameHandle) {  // for view creation (later)
+D3D12_CPU_DESCRIPTOR_HANDLE real_cpu_handle(uint64_t gameHandle) {  // game handle -> real heap handle
     D3D12_CPU_DESCRIPTOR_HANDLE h{(SIZE_T)gameHandle};
     AcquireSRWLockShared(&g_heapTableLock);
     auto it = g_heapsByCpu.upper_bound(gameHandle);
@@ -719,6 +747,137 @@ HRESULT WINAPI Device_CreateDescriptorHeap(void* self, const XboxHeapDesc* x, RE
     ReleaseSRWLockExclusive(&g_heapTableLock);
     *out = obj;
     return S_OK;
+}
+
+// ------------------------------------------------------------------ views and descriptor copies
+// Device slots 16-24 keep the PC order and signatures (descriptor handles by value, 8 bytes).
+// The game creates views straight into its own descriptor memory (e.g. game+0x164ee0, which
+// then flushes the cache lines with clwb), so destination handles are translated into the real
+// heap that stands for that memory; resources are unwrapped; Xbox GPU addresses translated.
+D3D12_DESCRIPTOR_HEAP_TYPE pc_heap_type(UINT t) {
+    return t < 4 ? (D3D12_DESCRIPTOR_HEAP_TYPE)t : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+}
+bool dest_ok(uint64_t game, D3D12_CPU_DESCRIPTOR_HANDLE& real, const char* what) {
+    real = real_cpu_handle(game);
+    if (real.ptr == game) {
+        // Either a heap Lockhart created without game memory (identity) or a handle outside every
+        // heap (e.g. past the GPU's heap-size cap). Accept identity only when some heap starts there.
+        AcquireSRWLockShared(&g_heapTableLock);
+        bool known = false;
+        auto it = g_heapsByCpu.upper_bound(game);
+        if (it != g_heapsByCpu.begin()) {
+            HeapData* d = (--it)->second;
+            known = game - d->cpuStart < (uint64_t)d->desc.NumDescriptors * d->increment;
+        }
+        ReleaseSRWLockShared(&g_heapTableLock);
+        if (!known) {
+            static volatile LONG n = 0;
+            if (InterlockedIncrement(&n) <= 20)
+                lh::log("d3d12: %s into descriptor 0x%llx, which is outside every descriptor heap - skipped", what, game);
+            return false;
+        }
+    }
+    return true;
+}
+ID3D12Resource* res_real(void* w) { return w ? res_of(w)->real : nullptr; }
+void log_view(const char* what, void* res, const void* desc, size_t descSize, uint64_t dest) {
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) > 40) return;
+    char hex[200] = "";
+    const uint8_t* b = (const uint8_t*)desc;
+    for (size_t i = 0, o = 0; b && i < descSize && o + 3 < sizeof(hex); i++) o += snprintf(hex + o, sizeof(hex) - o, "%02x", b[i]);
+    lh::log("device %s(resource %p, dest 0x%llx) desc %s", what, res, dest, b ? hex : "(null)");
+}
+
+void WINAPI Device_CreateConstantBufferView(void* self, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, uint64_t dest) {
+    log_view("#17 CreateConstantBufferView", nullptr, desc, sizeof(*desc), dest);
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    if (!dest_ok(dest, h, "CBV")) return;
+    D3D12_CONSTANT_BUFFER_VIEW_DESC pc{};
+    if (desc) {
+        pc = *desc;
+        pc.BufferLocation = pc_gpu_address(desc->BufferLocation);
+        if (!pc.BufferLocation) pc.SizeInBytes = 0;
+    }
+    data<DeviceData>(self)->real->CreateConstantBufferView(desc ? &pc : nullptr, h);
+}
+void WINAPI Device_CreateShaderResourceView(void* self, void* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, uint64_t dest) {
+    log_view("#18 CreateShaderResourceView", res, desc, desc ? sizeof(*desc) : 0, dest);
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    if (!dest_ok(dest, h, "SRV")) return;
+    if (!res && !desc) return;  // nothing to describe; PC would reject it
+    D3D12_SHADER_RESOURCE_VIEW_DESC pc;
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* use = desc;
+    if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+        pc = *desc;
+        pc.RaytracingAccelerationStructure.Location = pc_gpu_address(desc->RaytracingAccelerationStructure.Location);
+        use = &pc;
+    }
+    data<DeviceData>(self)->real->CreateShaderResourceView(res_real(res), use, h);
+}
+void WINAPI Device_CreateUnorderedAccessView(void* self, void* res, void* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+                                             uint64_t dest) {
+    log_view("#19 CreateUnorderedAccessView", res, desc, desc ? sizeof(*desc) : 0, dest);
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    if (!dest_ok(dest, h, "UAV")) return;
+    if (!res && !desc) return;
+    data<DeviceData>(self)->real->CreateUnorderedAccessView(res_real(res), res_real(counter), desc, h);
+}
+void WINAPI Device_CreateRenderTargetView(void* self, void* res, const D3D12_RENDER_TARGET_VIEW_DESC* desc, uint64_t dest) {
+    log_view("#20 CreateRenderTargetView", res, desc, desc ? sizeof(*desc) : 0, dest);
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    if (!dest_ok(dest, h, "RTV")) return;
+    if (!res && !desc) return;
+    data<DeviceData>(self)->real->CreateRenderTargetView(res_real(res), desc, h);
+}
+void WINAPI Device_CreateDepthStencilView(void* self, void* res, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc, uint64_t dest) {
+    log_view("#21 CreateDepthStencilView", res, desc, desc ? sizeof(*desc) : 0, dest);
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    if (!dest_ok(dest, h, "DSV")) return;
+    if (!res && !desc) return;
+    data<DeviceData>(self)->real->CreateDepthStencilView(res_real(res), desc, h);
+}
+void WINAPI Device_CreateSampler(void* self, const D3D12_SAMPLER_DESC* desc, uint64_t dest) {
+    log_view("#22 CreateSampler", nullptr, desc, desc ? sizeof(*desc) : 0, dest);
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    if (!dest_ok(dest, h, "sampler") || !desc) return;
+    data<DeviceData>(self)->real->CreateSampler(desc, h);
+}
+void WINAPI Device_CopyDescriptorsSimple(void* self, UINT count, uint64_t dest, uint64_t src, UINT type) {
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 20)
+        lh::log("device #24 CopyDescriptorsSimple(%u, dest 0x%llx, src 0x%llx, type %u)", count, dest, src, type);
+    D3D12_CPU_DESCRIPTOR_HANDLE d, s;
+    if (!dest_ok(dest, d, "copy") || !dest_ok(src, s, "copy (source)")) return;
+    data<DeviceData>(self)->real->CopyDescriptorsSimple(count, d, s, pc_heap_type(type));
+}
+void WINAPI Device_CopyDescriptors(void* self, UINT nd, const uint64_t* dStarts, const UINT* dSizes, UINT ns,
+                                   const uint64_t* sStarts, const UINT* sSizes, UINT type) {
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 20) lh::log("device #23 CopyDescriptors(%u ranges -> %u ranges, type %u)", ns, nd, type);
+    std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> d(nd), s(ns);
+    for (UINT i = 0; i < nd; i++)
+        if (!dest_ok(dStarts[i], d[i], "copy")) return;
+    for (UINT i = 0; i < ns; i++)
+        if (!dest_ok(sStarts[i], s[i], "copy (source)")) return;
+    data<DeviceData>(self)->real->CopyDescriptors(nd, d.data(), dSizes, ns, s.data(), sSizes, pc_heap_type(type));
+}
+
+// device #16 CreateRootSignature(nodeMask, blob, size, riid, &root). The blob comes from the
+// game's compiled shaders; PC accepts standard serialized root signatures. Logged either way.
+HRESULT WINAPI Device_CreateRootSignature(void* self, UINT, const void* blob, SIZE_T size, REFIID, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    ID3D12RootSignature* rs = nullptr;
+    HRESULT hr = data<DeviceData>(self)->real->CreateRootSignature(0, blob, size, __uuidof(ID3D12RootSignature), (void**)&rs);
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 20 || FAILED(hr)) {
+        const uint8_t* b = (const uint8_t*)blob;
+        lh::log("device #16 CreateRootSignature(%zu bytes, starts %02x%02x%02x%02x) -> 0x%08lX", (size_t)size,
+                size > 0 ? b[0] : 0, size > 1 ? b[1] : 0, size > 2 ? b[2] : 0, size > 3 ? b[3] : 0, (unsigned long)hr);
+    }
+    if (FAILED(hr)) return hr;
+    return wrap<UnknownData>("ID3D12RootSignature (Xbox)", g_sigVt, rs, out);
 }
 
 ID3D12Device* create_pc_device() {
@@ -793,6 +952,15 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         vt[0] = (void*)&Device_QueryInterface;
         vt[133] = (void*)&Device_CreatePlacedResourceX;
         vt[14] = (void*)&Device_CreateDescriptorHeap;
+        vt[16] = (void*)&Device_CreateRootSignature;
+        vt[17] = (void*)&Device_CreateConstantBufferView;
+        vt[18] = (void*)&Device_CreateShaderResourceView;
+        vt[19] = (void*)&Device_CreateUnorderedAccessView;
+        vt[20] = (void*)&Device_CreateRenderTargetView;
+        vt[21] = (void*)&Device_CreateDepthStencilView;
+        vt[22] = (void*)&Device_CreateSampler;
+        vt[23] = (void*)&Device_CopyDescriptors;
+        vt[24] = (void*)&Device_CopyDescriptorsSimple;
         g_heapVt = lh::probe_vtable_copy();
         g_heapVt[6] = (void*)&Object_SetName;
         g_heapVt[8] = (void*)&Heap_GetDesc;
