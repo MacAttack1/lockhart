@@ -560,30 +560,52 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
                 (unsigned)desc->Flags, state);
     HANDLE section = nullptr;
     uint64_t offset = 0, sectionSize = 0, contiguous = 0;
-    if (!xmem_lookup() || !xmem_lookup()((void*)address, &section, &offset, &sectionSize, &contiguous)) {
-        lh::log("  address 0x%llx is not memory from xmem physical pages - not supported yet", address);
-        return E_INVALIDARG;
-    }
     D3D12_RESOURCE_DESC pc = *desc;
+    pc.Alignment = 0;
     pc.Flags = (D3D12_RESOURCE_FLAGS)((pc.Flags & 0x7F) | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
     D3D12_RESOURCE_ALLOCATION_INFO info = dev->GetResourceAllocationInfo(0, 1, &pc);
-    if (info.SizeInBytes > contiguous) {
-        lh::log("  resource needs %llu bytes but only %llu are contiguous in one section", info.SizeInBytes, contiguous);
-        return E_INVALIDARG;
-    }
-    if (info.Alignment && (offset % info.Alignment)) {
-        lh::log("  section offset 0x%llx is not %llu-aligned as PC D3D12 requires", offset, info.Alignment);
-        return E_INVALIDARG;
-    }
-    ID3D12Heap* heap = heap_for_section(dev, section);
-    if (!heap) return E_FAIL;
+    const char* why = nullptr;
+    if (!xmem_lookup() || !xmem_lookup()((void*)address, &section, &offset, &sectionSize, &contiguous))
+        why = "the address is not memory from xmem physical pages";
+    else if (info.SizeInBytes > contiguous)
+        why = "the memory behind it is not one contiguous run of one section";
+    else if (info.Alignment && (offset % info.Alignment))
+        why = "the section offset is not aligned as PC D3D12 requires";
     ID3D12Resource* r = nullptr;
-    HRESULT hr = dev->CreatePlacedResource(heap, offset, &pc, D3D12_RESOURCE_STATE_COMMON,
+    HRESULT hr = E_FAIL;
+    if (!why) {
+        ID3D12Heap* heap = heap_for_section(dev, section);
+        if (!heap) why = "no GPU heap could be opened over the section";
+        else {
+            hr = dev->CreatePlacedResource(heap, offset, &pc, D3D12_RESOURCE_STATE_COMMON,
                                            desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? nullptr : clear,
                                            __uuidof(ID3D12Resource), (void**)&r);
-    if (FAILED(hr)) {
-        lh::log("  PC CreatePlacedResource failed 0x%08lX (section offset 0x%llx)", (unsigned long)hr, offset);
-        return hr;
+            if (FAILED(hr)) {
+                lh::log("  PC CreatePlacedResource failed 0x%08lX (section offset 0x%llx)", (unsigned long)hr, offset);
+                why = "CreatePlacedResource failed";
+            } else if (verbose) {
+                lh::log("  -> placed in game memory (section offset 0x%llx, PC GPU address 0x%llx)", offset,
+                        r->GetGPUVirtualAddress());
+            }
+        }
+    }
+    if (why) {
+        // Fallback so start-up can continue: a separate GPU resource. The game's writes to its
+        // memory do NOT reach it yet - logged loudly so it can be fixed when it matters.
+        lh::log("  NOT SHARED (%s; needs %llu bytes, %llu contiguous) - using separate GPU memory", why,
+                info.SizeInBytes, contiguous);
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC cd = pc;
+        cd.Flags = (D3D12_RESOURCE_FLAGS)(cd.Flags & ~D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+        if (cd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) cd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &cd, D3D12_RESOURCE_STATE_COMMON,
+                                          desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? nullptr : clear,
+                                          __uuidof(ID3D12Resource), (void**)&r);
+        if (FAILED(hr)) {
+            lh::log("  fallback CreateCommittedResource failed 0x%08lX", (unsigned long)hr);
+            return hr;
+        }
     }
     void* obj = lh::make_probe_object("ID3D12Resource (Xbox)", g_resourceVt, sizeof(ResourceData));
     if (!obj) {
@@ -594,7 +616,6 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
     d->real = r;
     d->xboxAddress = address;
     d->desc = *desc;
-    if (verbose) lh::log("  -> placed in section at offset 0x%llx (PC GPU address 0x%llx)", offset, r->GetGPUVirtualAddress());
     *out = obj;
     return S_OK;
 }

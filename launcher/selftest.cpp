@@ -125,6 +125,13 @@ void test_xmem(HMODULE x) {
     BOOL ok = PAlloc(0x380, &count, pages);
     result(ok && count == 64, "allocate 64 physical pages (4 MB)");
     if (!ok) return;
+    {   // Back-to-back calls continue in the same section, so a GPU buffer can span them (device #133).
+        ULONG_PTR more[8];
+        ULONG_PTR mc = 8;
+        bool next = PAlloc(0x280, &mc, more) && mc == 8;
+        result(next && more[0] == pages[63] + 1, "next allocation continues right after the previous one");
+        if (next) PFree(mc, more);
+    }
 
     result(Map(cpu, 64, pages) == cpu, "map pages into CPU view");
     result(Map(gpu, 64, pages) == gpu, "map same pages into GPU view");

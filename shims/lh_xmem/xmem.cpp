@@ -26,6 +26,7 @@
 #include "../../common/xboxpaths.h"
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <sys/stat.h>
 #include <algorithm>
 #include <map>
@@ -84,8 +85,16 @@ struct Lock {
 struct Section {
     HANDLE handle;
     uint64_t pages;
-    uint64_t live;  // pages not yet freed
+    uint64_t live;               // pages handed out and not yet freed
+    std::vector<uint8_t> used;   // per page: 0 never used, 1 handed out, 2 freed (holds old data)
+    uint64_t next = 0;           // where the next allocation starts looking (keeps calls back to back)
 };
+// Physical pages come out of big shared "chunk" sections, carved front to back. The game often
+// builds one GPU buffer from several XMemAllocatePhysicalPages calls mapped side by side (seen: a
+// 174 MB pool made of ~27 MB calls); carving consecutive calls from one chunk keeps those pages
+// consecutive in one section, which is what lets the GPU place the whole buffer over them
+// (d3d12 device #133 opens a GPU heap per section). Requests bigger than a chunk get their own.
+constexpr uint64_t kChunkPages = 8192;  // 512 MB
 std::map<uint64_t, Section> g_sections;
 uint64_t g_nextSection = 1;
 uint64_t g_physBytes = 0, g_physPeak = 0;
@@ -375,22 +384,71 @@ extern "C" BOOL WINAPI lh_XMemAllocatePhysicalPages(ULONGLONG flags, ULONG_PTR* 
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    uint64_t bytes = (uint64_t)*count * kPage;
-    HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT,
-                                  (DWORD)(bytes >> 32), (DWORD)bytes, nullptr);
-    if (!h) {
-        lh::log("XMemAllocatePhysicalPages: %llu MB failed (error %lu)", (unsigned long long)(bytes >> 20), GetLastError());
-        *count = 0;
-        return FALSE;
-    }
+    const uint64_t n = *count;
+    const uint64_t align = (n % 32 == 0) ? 32 : 1;  // whole 2 MB clusters start 2 MB aligned
     Lock l;
-    uint64_t id = g_nextSection++;
-    g_sections[id] = Section{h, *count, *count};
-    for (ULONG_PTR i = 0; i < *count; i++) pages[i] = (ULONG_PTR)pfn_make(id, i);
-    g_physBytes += bytes;
+    auto find_run = [&](Section& sec, uint64_t from) -> uint64_t {
+        for (uint64_t i = (from + align - 1) / align * align; i + n <= sec.pages; i += align) {
+            uint64_t j = 0;
+            while (j < n && sec.used[i + j] != 1) j++;
+            if (j == n) return i;
+            i += j / align * align;  // skip past the page that blocked this run
+        }
+        return UINT64_MAX;
+    };
+    uint64_t id = 0, at = UINT64_MAX;
+    if (n <= kChunkPages) {
+        for (auto it = g_sections.rbegin(); it != g_sections.rend() && at == UINT64_MAX; ++it) {
+            if (it->second.pages != kChunkPages) continue;  // newest chunk first keeps related calls together
+            at = find_run(it->second, it->second.next);
+            if (at == UINT64_MAX) at = find_run(it->second, 0);
+            if (at != UINT64_MAX) id = it->first;
+        }
+    }
+    if (at == UINT64_MAX) {
+        const uint64_t pagesNew = n <= kChunkPages ? kChunkPages : n;
+        const uint64_t bytes = pagesNew * kPage;
+        HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT,
+                                      (DWORD)(bytes >> 32), (DWORD)bytes, nullptr);
+        if (!h) {
+            lh::log("XMemAllocatePhysicalPages: new %llu MB section failed (error %lu)", (unsigned long long)(bytes >> 20),
+                    GetLastError());
+            *count = 0;
+            return FALSE;
+        }
+        id = g_nextSection++;
+        Section sec{h, pagesNew, 0};
+        sec.used.assign(pagesNew, 0);
+        g_sections[id] = std::move(sec);
+        at = 0;
+    }
+    Section& sec = g_sections[id];
+    // Pages handed out again still hold the previous owner's data; the console gives out zeroed
+    // pages, so clear those (through a short-lived view of just that range).
+    for (uint64_t i = 0; i < n;) {
+        if (sec.used[at + i] != 2) {
+            i++;
+            continue;
+        }
+        uint64_t j = i;
+        while (j < n && sec.used[at + j] == 2) j++;
+        uint64_t off = (at + i) * kPage, len = (j - i) * kPage;
+        if (void* v = MapViewOfFile(sec.handle, FILE_MAP_WRITE, (DWORD)(off >> 32), (DWORD)off, (SIZE_T)len)) {
+            memset(v, 0, (size_t)len);
+            UnmapViewOfFile(v);
+        }
+        i = j;
+    }
+    for (uint64_t i = 0; i < n; i++) {
+        sec.used[at + i] = 1;
+        pages[i] = (ULONG_PTR)pfn_make(id, at + i);
+    }
+    sec.live += n;
+    sec.next = at + n;
+    g_physBytes += n * kPage;
     if (g_physBytes > g_physPeak) g_physPeak = g_physBytes;
-    TRACE("XMemAllocatePhysicalPages(flags 0x%llx, %llu pages) -> section %llu; total %llu MB", flags,
-          (unsigned long long)*count, (unsigned long long)id, (unsigned long long)(g_physBytes >> 20));
+    TRACE("XMemAllocatePhysicalPages(flags 0x%llx, %llu pages) -> section %llu page %llu; total %llu MB", flags,
+          (unsigned long long)n, (unsigned long long)id, (unsigned long long)at, (unsigned long long)(g_physBytes >> 20));
     return TRUE;
 }
 
@@ -401,8 +459,13 @@ extern "C" BOOL WINAPI lh_XMemFreePhysicalPages(ULONG_PTR count, ULONG_PTR* page
     for (ULONG_PTR i = 0; i < count; i++) {
         auto s = g_sections.find(pfn_section(pages[i]));
         if (s == g_sections.end()) continue;
+        uint64_t idx = pfn_index(pages[i]);
+        if (idx >= s->second.pages || s->second.used[idx] != 1) continue;  // double free: ignore
+        s->second.used[idx] = 2;
         g_physBytes -= kPage;
-        if (--s->second.live == 0) {  // views keep the memory alive until they are unmapped
+        // Chunks stay open for reuse (a GPU heap may also sit on them); one-off big sections go
+        // away with their last page - views still mapped keep the memory alive until unmapped.
+        if (--s->second.live == 0 && s->second.pages != kChunkPages) {
             CloseHandle(s->second.handle);
             g_sections.erase(s);
         }
