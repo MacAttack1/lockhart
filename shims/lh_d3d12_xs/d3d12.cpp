@@ -1295,6 +1295,60 @@ bool view_dimension_fits(const D3D12_RESOURCE_DESC& rd, UINT viewDim, bool uav) 
         default: return false;
     }
 }
+// Usage flags and mip / array ranges: the other ways a view gets the device removed (seen next:
+// "A UnorderedAccessView cannot be created of a Resource that did not specify
+// D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS" - e.g. formats whose UAV use this GPU lacks).
+UINT mip_count(const D3D12_RESOURCE_DESC& rd) {
+    if (rd.MipLevels) return rd.MipLevels;
+    UINT64 m = rd.Width > rd.Height ? rd.Width : rd.Height;
+    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && rd.DepthOrArraySize > m) m = rd.DepthOrArraySize;
+    UINT n = 0;
+    while (m) { n++; m >>= 1; }
+    return n ? n : 1;
+}
+const char* srv_problem(const D3D12_RESOURCE_DESC& rd, const D3D12_SHADER_RESOURCE_VIEW_DESC& v) {
+    if (rd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) return "resource denies shader reads";
+    const UINT mips = mip_count(rd), slices = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : rd.DepthOrArraySize;
+    switch (v.ViewDimension) {
+        case D3D12_SRV_DIMENSION_TEXTURE1D: return v.Texture1D.MostDetailedMip >= mips ? "mip out of range" : nullptr;
+        case D3D12_SRV_DIMENSION_TEXTURE2D: return v.Texture2D.MostDetailedMip >= mips ? "mip out of range" : nullptr;
+        case D3D12_SRV_DIMENSION_TEXTURE3D: return v.Texture3D.MostDetailedMip >= mips ? "mip out of range" : nullptr;
+        case D3D12_SRV_DIMENSION_TEXTURECUBE: return v.TextureCube.MostDetailedMip >= mips ? "mip out of range" : nullptr;
+        case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
+            return v.Texture1DArray.MostDetailedMip >= mips ? "mip out of range"
+                 : (uint64_t)v.Texture1DArray.FirstArraySlice + (v.Texture1DArray.ArraySize ? v.Texture1DArray.ArraySize : 1) > slices ? "slices out of range" : nullptr;
+        case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+            return v.Texture2DArray.MostDetailedMip >= mips ? "mip out of range"
+                 : (uint64_t)v.Texture2DArray.FirstArraySlice + (v.Texture2DArray.ArraySize ? v.Texture2DArray.ArraySize : 1) > slices ? "slices out of range" : nullptr;
+        case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
+            return v.TextureCubeArray.MostDetailedMip >= mips ? "mip out of range"
+                 : (uint64_t)v.TextureCubeArray.First2DArrayFace + 6ull * (v.TextureCubeArray.NumCubes ? v.TextureCubeArray.NumCubes : 1) > slices ? "slices out of range" : nullptr;
+        default: return nullptr;
+    }
+}
+const char* uav_problem(const D3D12_RESOURCE_DESC& rd, const D3D12_UNORDERED_ACCESS_VIEW_DESC& v) {
+    if (!(rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return "resource lacks ALLOW_UNORDERED_ACCESS";
+    const UINT mips = mip_count(rd), slices = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : rd.DepthOrArraySize;
+    switch (v.ViewDimension) {
+        case D3D12_UAV_DIMENSION_TEXTURE1D: return v.Texture1D.MipSlice >= mips ? "mip out of range" : nullptr;
+        case D3D12_UAV_DIMENSION_TEXTURE2D: return v.Texture2D.MipSlice >= mips ? "mip out of range" : nullptr;
+        case D3D12_UAV_DIMENSION_TEXTURE3D: return v.Texture3D.MipSlice >= mips ? "mip out of range" : nullptr;
+        case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+            return v.Texture1DArray.MipSlice >= mips ? "mip out of range"
+                 : (uint64_t)v.Texture1DArray.FirstArraySlice + (v.Texture1DArray.ArraySize ? v.Texture1DArray.ArraySize : 1) > slices ? "slices out of range" : nullptr;
+        case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+            return v.Texture2DArray.MipSlice >= mips ? "mip out of range"
+                 : (uint64_t)v.Texture2DArray.FirstArraySlice + (v.Texture2DArray.ArraySize ? v.Texture2DArray.ArraySize : 1) > slices ? "slices out of range" : nullptr;
+        default: return nullptr;
+    }
+}
+void note_view_problem(const char* what, const char* problem, const D3D12_RESOURCE_DESC& rd) {
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 30)
+        lh::log("  %s: %s (resource %llux%ux%u, format %d, %u mips, flags 0x%x) - null view instead", what, problem, rd.Width,
+                rd.Height, (unsigned)rd.DepthOrArraySize, (int)rd.Format, (unsigned)rd.MipLevels, (unsigned)rd.Flags);
+}
+
 template <class Desc>
 void note_bad_view(const char* what, const D3D12_RESOURCE_DESC& rd, const Desc& v) {
     static volatile LONG n = 0;
@@ -1363,6 +1417,11 @@ void WINAPI Device_CreateShaderResourceView(void* self, void* res, const D3D12_S
             null_srv(data<DeviceData>(self)->real, *use, h);
             return;
         }
+        if (const char* why = srv_problem(rd, *use)) {
+            note_view_problem("#18 SRV", why, rd);
+            null_srv(data<DeviceData>(self)->real, *use, h);
+            return;
+        }
     }
     data<DeviceData>(self)->real->CreateShaderResourceView(rr, use, h);
 }
@@ -1386,6 +1445,17 @@ void WINAPI Device_CreateUnorderedAccessView(void* self, void* res, void* counte
             null_uav(data<DeviceData>(self)->real, *use, h);
             return;
         }
+        if (const char* why = uav_problem(rd, *use)) {
+            note_view_problem("#19 UAV", why, rd);
+            null_uav(data<DeviceData>(self)->real, *use, h);
+            return;
+        }
+    } else if (rr && !use) {
+        D3D12_RESOURCE_DESC rd = rr->GetDesc();
+        if (!(rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+            note_view_problem("#19 UAV", "resource lacks ALLOW_UNORDERED_ACCESS", rd);
+            return;  // no description to make a typed null from; leave the descriptor as it was
+        }
     }
     data<DeviceData>(self)->real->CreateUnorderedAccessView(rr, res_real(counter), use, h);
 }
@@ -1399,6 +1469,13 @@ void WINAPI Device_CreateRenderTargetView(void* self, void* res, const D3D12_REN
     if (desc && res) {
         UINT f = host_view_format(res_real(res), (UINT)desc->Format, 'R');
         if (f != (UINT)desc->Format) { pc = *desc; pc.Format = (DXGI_FORMAT)f; use = &pc; }
+    }
+    if (ID3D12Resource* rr = res_real(res)) {
+        D3D12_RESOURCE_DESC rd = rr->GetDesc();
+        if (!(rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) {
+            note_view_problem("#20 RTV", "resource lacks ALLOW_RENDER_TARGET - descriptor left as it was", rd);
+            return;
+        }
     }
     data<DeviceData>(self)->real->CreateRenderTargetView(res_real(res), use, h);
 }
@@ -1423,6 +1500,13 @@ void WINAPI Device_CreateDepthStencilView(void* self, void* res, const D3D12_DEP
         } else if (desc) {
             UINT f = host_view_format(r, (UINT)desc->Format, 'D');
             if (f != (UINT)desc->Format) { pc = *desc; pc.Format = (DXGI_FORMAT)f; use = &pc; }
+        }
+    }
+    if (ID3D12Resource* rr = res_real(res)) {
+        D3D12_RESOURCE_DESC rd = rr->GetDesc();
+        if (!(rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
+            note_view_problem("#21 DSV", "resource lacks ALLOW_DEPTH_STENCIL - descriptor left as it was", rd);
+            return;
         }
     }
     data<DeviceData>(self)->real->CreateDepthStencilView(res_real(res), use, h);
@@ -1508,6 +1592,11 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
         D3D12_RESOURCE_DESC have = r->GetDesc();
         if (!view_dimension_fits(have, (UINT)v.ViewDimension, false)) {
             note_bad_view("#70 SRV", have, v);
+            null_srv(data<DeviceData>(self)->real, x->view, h);
+            return;
+        }
+        if (const char* why = srv_problem(have, v)) {
+            note_view_problem("#70 SRV", why, have);
             null_srv(data<DeviceData>(self)->real, x->view, h);
             return;
         }
