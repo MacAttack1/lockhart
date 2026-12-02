@@ -105,6 +105,7 @@ ID3D12Device* g_pcDevice;
 // The PC device was removed (DXGI_ERROR_DEVICE_REMOVED 0x887A0005 and friends): say why, once.
 // DRED (enabled at device creation) adds the GPU page-fault address and, per command list, how
 // far the GPU got (auto-breadcrumbs); the debug layer's stored messages come last.
+void log_last_debug_messages(int count);
 void report_removed(const char* where) {
     static volatile LONG once = 0;
     ID3D12Device* dev = g_pcDevice;
@@ -116,6 +117,7 @@ void report_removed(const char* where) {
             : reason == (HRESULT)0x887A0007 ? " (reset)"
             : reason == (HRESULT)0x887A0020 ? " (driver internal error)"
             : reason == (HRESULT)0x887A0005 ? " (removed)" : "");
+    log_last_debug_messages(12);  // with the debug layer: what the runtime objected to last
     ID3D12DeviceRemovedExtendedData* dred = nullptr;
     if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData), (void**)&dred))) {
         D3D12_DRED_PAGE_FAULT_OUTPUT pf{};
@@ -1398,6 +1400,19 @@ void note_bad_view(const char* what, const D3D12_RESOURCE_DESC& rd, const Desc& 
                 what, (int)v.ViewDimension, (int)rd.Dimension, rd.Width, rd.Height, (unsigned)rd.DepthOrArraySize,
                 rd.SampleDesc.Count);
 }
+// Stencil reads of a depth-stencil texture: on PC the stencil is plane 1, and an SRV with a
+// stencil format (X24_TYPELESS_G8_UINT, X32_TYPELESS_G8X24_UINT) must say PlaneSlice 1 - with
+// plane 0 the runtime rejects it, which removes the device. The console's own stencil format
+// (X16_TYPELESS_G8_UINT, mapped to X24...) carries no plane, so it is set here. Depth formats
+// (R24_UNORM_X8_TYPELESS, R32_FLOAT_X8X24_TYPELESS) are plane 0.
+void fix_srv_plane(D3D12_SHADER_RESOURCE_VIEW_DESC& v) {
+    const bool stencil = v.Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT || v.Format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    const bool depth = v.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS || v.Format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    if (!stencil && !depth) return;
+    const UINT plane = stencil ? 1 : 0;
+    if (v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) v.Texture2D.PlaneSlice = plane;
+    else if (v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) v.Texture2DArray.PlaneSlice = plane;
+}
 // A null descriptor of the view's own kind (PC wants a format for typed nulls).
 void null_srv(ID3D12Device* dev, D3D12_SHADER_RESOURCE_VIEW_DESC v, D3D12_CPU_DESCRIPTOR_HANDLE h) {
     if (v.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE || v.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN)
@@ -1451,6 +1466,10 @@ void WINAPI Device_CreateShaderResourceView(void* self, void* res, const D3D12_S
         }
     }
     ID3D12Resource* rr = res_real(res);
+    if (use && use->ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+        if (use != &pc) { pc = *use; use = &pc; }
+        fix_srv_plane(pc);
+    }
     if (rr && use && use->ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
         D3D12_RESOURCE_DESC rd = rr->GetDesc();
         if (!view_dimension_fits(rd, (UINT)use->ViewDimension, false)) {
@@ -1629,6 +1648,7 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
         v.Buffer.FirstElement += offset / stride;
     }
     v.Format = (DXGI_FORMAT)host_view_format(r, (UINT)v.Format, 'S');  // same PC format rules as #18
+    fix_srv_plane(v);
     {
         D3D12_RESOURCE_DESC have = r->GetDesc();
         if (!view_dimension_fits(have, (UINT)v.ViewDimension, false)) {
