@@ -1,0 +1,139 @@
+From 1175bdb67d9cf0f0d01ce372091a7cfb70ad12d7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 21:44:50 -0600
+Subject: [PATCH] lockhart-export: write each vertex program's rectangle-list
+ geometry stage
+
+The console's rectangle pipelines (topology type 19, drawn with topology 17)
+need the geometry stage pipeline::host adds (emit::rect_list_gs). Lockhart
+cannot build DXIL, so the exporter writes it next to the translation as
+<digest>_rect.gs (raw DXIL, made from the vertex outputs alone) for every
+Es/Gs/Vs translation; vertex programs without one are counted in the
+summary.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014bZSuBzNMGFwhoEXffqP2g
+---
+ apps/victory/src/translate.rs            | 36 ++++++++++++++++++++++++
+ crates/victory-gpu/src/shader_cache.rs   | 18 ++++++++++++
+ crates/victory-hle/src/modules/d3d12x.rs | 14 +++++++++
+ 3 files changed, 68 insertions(+)
+
+diff --git a/apps/victory/src/translate.rs b/apps/victory/src/translate.rs
+index 62e3f62..8a8a01e 100644
+--- a/apps/victory/src/translate.rs
++++ b/apps/victory/src/translate.rs
+@@ -680,6 +680,17 @@ pub fn lockhart_export(paths: Vec<PathBuf>, out: &Path, jobs: Option<usize>) ->
+         written.fetch_add(1, Ordering::Relaxed);
+         Ok(entry.get(4..8).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+     };
++    // `<digest>_rect.gs`: raw DXIL of the rectangle-list geometry stage
++    // (Lockhart adds it to pipelines whose topology type is rectangles).
++    let rects = AtomicUsize::new(0);
++    let rect_failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
++    let rect_gs = |bytes: &[u8]| -> Result<bool, String> {
++        let Some(name) = export_name(bytes, false) else { return Err("container too short".into()) };
++        let Some(gs) = victory_hle::modules::d3d12x::export_rect_gs(bytes)? else { return Ok(false) };
++        let name = name.replace(".vsh", "_rect.gs");
++        std::fs::write(out.join(&name), &gs).map_err(|e| format!("writing {name}: {e}"))?;
++        Ok(true)
++    };
+     for (index, path) in files.iter().enumerate() {
+         let Ok(data) = std::fs::read(path) else {
+             continue;
+@@ -696,6 +707,22 @@ pub fn lockhart_export(paths: Vec<PathBuf>, out: &Path, jobs: Option<usize>) ->
+                 if stage == Some(5) {
+                     contain_panic(|| export(&bytes, true))?;
+                 }
++                // Es, Gs, Vs (2..=4): the program a pipeline's VS slot holds.
++                // Its rectangle-list geometry stage, for the console's
++                // rectangle pipelines; one a shape cannot have is counted,
++                // not fatal (the vertex translation stands).
++                if matches!(stage, Some(2..=4)) {
++                    match contain_panic(|| rect_gs(&bytes)) {
++                        Ok(true) => {
++                            rects.fetch_add(1, Ordering::Relaxed);
++                        }
++                        Ok(false) => {}
++                        Err(why) => {
++                            let mut failed = lock(&rect_failed);
++                            failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
++                        }
++                    }
++                }
+                 Ok(())
+             });
+             if let Err(why) = result {
+@@ -734,6 +761,15 @@ pub fn lockhart_export(paths: Vec<PathBuf>, out: &Path, jobs: Option<usize>) ->
+     for (why, (n, hash)) in failed {
+         println!("  {n:>5}  {why}  (e.g. {hash})");
+     }
++    let rect_failed = rect_failed.into_inner().unwrap_or_else(|e| e.into_inner());
++    println!(
++        "{} rectangle geometry stages written, {} vertex programs have none",
++        rects.load(Ordering::Relaxed),
++        rect_failed.values().map(|f| f.0).sum::<usize>()
++    );
++    for (why, (n, hash)) in rect_failed {
++        println!("  {n:>5}  {why}  (e.g. {hash})");
++    }
+     Ok(())
+ }
+ 
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index 32d4f9f..d422503 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -257,6 +257,24 @@ pub fn export(container: &[u8], masked: bool) -> Result<Vec<u8>, String> {
+     Ok(encode(&shader))
+ }
+ 
++/// `victory lockhart-export`: the rectangle-list geometry stage
++/// ([`victory_shader::emit::rect_list_gs`], as `pipeline::host` makes it for
++/// a rectangle pipeline) for the translation of a vertex-side container, as
++/// raw DXIL. Made from the vertex outputs alone: a pixel shader that reads
++/// the primitive id is not provided for (its pipeline is refused). `None`
++/// for other stages.
++pub fn export_rect_gs(container: &[u8]) -> Result<Option<Vec<u8>>, String> {
++    let _ = crate::host::host();
++    crate::descriptor::host::probe_view_limit();
++    let shader = host_shader(container)?;
++    if !matches!(shader.stage, HwStage::Es | HwStage::Gs | HwStage::Vs) {
++        return Ok(None);
++    }
++    victory_shader::emit::rect_list_gs(&shader.dxil, None)
++        .map(Some)
++        .map_err(|e| e.to_string())
++}
++
+ /// Translations the pipeline workers run at once, when
+ /// `VICTORY_TRANSLATE_JOBS` is set: `n`, or `auto` for the host's
+ /// processors less the title's (an Xbox Series title has 7 cores, 14
+diff --git a/crates/victory-hle/src/modules/d3d12x.rs b/crates/victory-hle/src/modules/d3d12x.rs
+index 17a173f..86d16b7 100644
+--- a/crates/victory-hle/src/modules/d3d12x.rs
++++ b/crates/victory-hle/src/modules/d3d12x.rs
+@@ -157,6 +157,20 @@ pub fn export_translation(container: &[u8], masked: bool) -> Result<Vec<u8>, Str
+     }
+ }
+ 
++/// `victory lockhart-export`: the rectangle-list geometry stage for a
++/// vertex-side container (raw DXIL), or `None` for other stages.
++pub fn export_rect_gs(container: &[u8]) -> Result<Option<Vec<u8>>, String> {
++    #[cfg(windows)]
++    {
++        victory_gpu::shader_cache::export_rect_gs(container)
++    }
++    #[cfg(not(windows))]
++    {
++        let _ = container;
++        Err("no host".into())
++    }
++}
++
+ /// Translates `container` into the cache ([`use_shader_cache`]) ahead of
+ /// any run: whether it was there already, or why it does not translate.
+ pub fn precompile(container: &[u8]) -> Result<bool, String> {
+-- 
+2.43.0
+

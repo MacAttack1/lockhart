@@ -1050,7 +1050,7 @@ uint64_t pc_gpu_address(uint64_t xbox) {
     auto it = g_gpuRanges.upper_bound(xbox);
     if (it != g_gpuRanges.begin()) {
         --it;
-        if (xbox - it->first < it->second.size) r = it->second.pcGpu + (xbox - it->first);
+        if (xbox - it->first < it->second.size && it->second.pcGpu) r = it->second.pcGpu + (xbox - it->first);
     }
     ReleaseSRWLockShared(&g_gpuLock);
     if (!r) {
@@ -1230,8 +1230,10 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
     d->xboxAddress = address;
     d->desc = *desc;
     AcquireSRWLockExclusive(&g_gpuLock);
+    // Textures have no PC GPU address (GetGPUVirtualAddress is 0 for them): their range is kept
+    // for resource_at, and pc_gpu_address gives 0 inside it.
     g_gpuRanges[address] = GpuRange{desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? desc->Width : info.SizeInBytes,
-                                    r->GetGPUVirtualAddress(), r};
+                                    desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? r->GetGPUVirtualAddress() : 0, r};
     ReleaseSRWLockExclusive(&g_gpuLock);
     *out = obj;
     return S_OK;
@@ -2335,6 +2337,7 @@ HRESULT create_translated_graphics(void* self, const D3D12_PIPELINE_STATE_STREAM
     size_t rootAt = SIZE_MAX;
     std::vector<TranslatedStage> stages;
     std::vector<size_t> codeAt;
+    D3D12_SHADER_BYTECODE titleVs{};
     for (const StreamSub& sub : subs) {
         if (sub.type == 0) {
             memcpy(&titleRoot, s.data() + sub.payload, 8);
@@ -2345,6 +2348,7 @@ HRESULT create_translated_graphics(void* self, const D3D12_PIPELINE_STATE_STREAM
         D3D12_SHADER_BYTECODE bc;
         memcpy(&bc, s.data() + sub.payload, sizeof(bc));
         if (!bc.pShaderBytecode || !bc.BytecodeLength) continue;
+        if (sub.type == 1) titleVs = bc;
         const lh::vsh::HostShader* t = find_translation(bc.pShaderBytecode, (size_t)bc.BytecodeLength, false);
         if (!t) {
             if (verbose) lh::log("  translated: no translation for the %s", kSubName[sub.type]);
@@ -2373,7 +2377,28 @@ HRESULT create_translated_graphics(void* self, const D3D12_PIPELINE_STATE_STREAM
         codeAt.push_back(sub.payload);
     }
     if (stages.empty() || rootAt == SIZE_MAX) return E_INVALIDARG;
+    // Console topology types (VIctory pipeline/host.rs): 19 rectangles, 32 quads. Both draw as
+    // triangles; a rectangle pipeline gets the geometry stage that completes each rectangle from
+    // its three vertices (the exporter's <vs digest>_rect.gs). Quads are drawn as triangle
+    // lists, as VIctory does.
+    const std::vector<uint8_t>* rectGs = nullptr;
+    for (const StreamSub& sub : subs) {
+        if (sub.type != 14) continue;  // PRIMITIVE_TOPOLOGY
+        uint32_t topo;
+        memcpy(&topo, s.data() + sub.payload, 4);
+        if (topo != 19 && topo != 32) continue;
+        if (topo == 19) {
+            rectGs = find_rect_gs(titleVs.pShaderBytecode, (size_t)titleVs.BytecodeLength);
+            if (!rectGs) {
+                if (verbose) lh::log("  translated: a rectangle pipeline without its geometry stage");
+                return E_NOTIMPL;
+            }
+        }
+        const uint32_t triangle = 3;
+        memcpy(s.data() + sub.payload, &triangle, 4);
+    }
     auto* tp = new TranslatedPipeline;
+    tp->rects = rectGs != nullptr;
     tp->titleRoot = titleRoot;
     ID3D12RootSignature* root = host_root_signature(data<DeviceData>(self)->real, stages.data(), stages.size(), false, &tp->stages);
     if (!root) {
@@ -2398,6 +2423,15 @@ HRESULT create_translated_graphics(void* self, const D3D12_PIPELINE_STATE_STREAM
             uint32_t* f = (uint32_t*)(s.data() + sub.payload);
             *f = pc_format(*f);
         }
+    }
+    if (rectGs) {  // one more subobject: GS (type 5, D3D12_SHADER_BYTECODE, 8-aligned)
+        s.resize((s.size() + 7) & ~(size_t)7);
+        const size_t at = s.size();
+        s.resize(at + 24, 0);
+        const uint32_t gsType = 5;
+        memcpy(s.data() + at, &gsType, 4);
+        D3D12_SHADER_BYTECODE gs{rectGs->data(), rectGs->size()};
+        memcpy(s.data() + at + 8, &gs, sizeof(gs));
     }
     ID3D12PipelineState* real = nullptr;
     D3D12_PIPELINE_STATE_STREAM_DESC pd{s.size(), s.data()};

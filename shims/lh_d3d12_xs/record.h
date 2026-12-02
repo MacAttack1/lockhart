@@ -38,12 +38,13 @@ bool recording_on() {
 // ---- counters (whole run) and their report ------------------------------------------------
 enum RecCounter {
     kDraws, kDispatches, kMeshes, kClears, kCopies, kBarriers,
-    kSkipNoPipeline, kSkipStandIn, kSkipWrongKind, kSkipTopology, kSkipIndexBuffer, kSkipIndirect, kSkipDispatchX,
+    kSkipNoPipeline, kSkipStandIn, kSkipRectangles, kSkipWrongKind, kSkipTopology, kSkipIndexBuffer, kSkipIndirect, kSkipDispatchX,
     kSkipCopyX, kSkipResolve, kSkipUavClear, kSkipCopyMismatch, kDummyRootView, kTableOutside, kRecCounters
 };
 const char* kRecNames[kRecCounters] = {
     "draws", "dispatches", "mesh dispatches", "clears", "copies", "barrier sync points",
-    "skipped: no pipeline set", "skipped: pipeline without a translation (stand-in or untranslated)", "skipped: pipeline of the other kind", "skipped: topology PC lacks",
+    "skipped: no pipeline set", "skipped: pipeline without a translation (stand-in or untranslated)",
+    "skipped: rectangles with a pipeline lacking the rectangle geometry stage", "skipped: pipeline of the other kind", "skipped: topology PC lacks",
     "skipped: index buffer not found", "skipped: ExecuteIndirect", "skipped: DispatchX", "skipped: CopyTextureRegionX/CopyResourceX",
     "skipped: ResolveSubresource", "skipped: UAV clear (shader-visible CPU handle)", "skipped: CopyResource of unlike resources",
     "root views read the dummy buffer", "tables outside the bound heaps"};
@@ -192,15 +193,40 @@ void sync_point(ID3D12GraphicsCommandList* L) {
 ID3D12GraphicsCommandList* rl(void* self) { return data<ListData>(self)->real; }
 
 // ---- state the PC list keeps -----------------------------------------------------------------
+// The console's own list topologies (VIctory draw.rs): 6 triangle fan, 17 rectangles, 18 line
+// loop, 19 quads, 20 quad strip. Rectangles draw as triangle lists through the pipeline's
+// rectangle geometry stage (translated_host.h find_rect_gs); the others as triangle lists, as
+// VIctory draws them. Resolved at each draw, since the pipeline decides for rectangles.
+const uint32_t kRectangles = 17;
 void WINAPI Rec_IASetPrimitiveTopology(void* self, UINT t) {
     ListState* s = list_state(self);
-    const bool ok = t <= 5 || (t >= 10 && t <= 13) || (t >= 33 && t <= 64);
-    s->topologyOk = ok;
-    if (ok) rl(self)->IASetPrimitiveTopology((D3D12_PRIMITIVE_TOPOLOGY)t);
-    else {
+    const bool pc = t <= 5 || (t >= 10 && t <= 13) || (t >= 33 && t <= 64);
+    const bool console = t == 6 || t == kRectangles || t == 18 || t == 19 || t == 20;
+    s->topology = t;
+    s->topologyOk = pc || console;
+    if (!s->topologyOk) {
         static volatile LONG n = 0;
         if (InterlockedIncrement(&n) <= 8) lh::log("record: topology %u has no PC equivalent - draws skipped until another is set", t);
+    } else if (console && t != kRectangles) {
+        static volatile LONG seen[32];
+        if (!InterlockedExchange(&seen[t], 1)) lh::log("record: console topology %u drawn as a triangle list", t);
     }
+}
+// The PC topology for this draw; false: do not draw.
+bool set_draw_topology(ListState* s, ID3D12GraphicsCommandList* L, const TranslatedPipeline* tp) {
+    if (!s->topologyOk) { rec(kSkipTopology); return false; }
+    uint32_t pc = s->topology;
+    if (pc == kRectangles) {
+        if (!tp->rects) { rec(kSkipRectangles); return false; }
+        pc = 4;
+    } else if (pc == 6 || pc == 18 || pc == 19 || pc == 20) {
+        pc = 4;
+    }
+    if (pc != s->boundTopology) {
+        L->IASetPrimitiveTopology((D3D12_PRIMITIVE_TOPOLOGY)pc);
+        s->boundTopology = pc;
+    }
+    return true;
 }
 void WINAPI Rec_RSSetViewports(void* self, UINT n, const D3D12_VIEWPORT* v) {
     if (n && v) rl(self)->RSSetViewports(n > 16 ? 16 : n, v);
@@ -281,7 +307,16 @@ uint32_t table_offset(ListState* s, uint64_t handle) {
         // The game's GPU handles are the real heap's (Heap_GetGPUDescriptorHandleForHeapStart).
         if (h->gpuStart && handle - h->gpuStart < span) return (uint32_t)(handle - h->gpuStart);
     }
-    if (handle) rec(kTableOutside);
+    if (handle) {
+        rec(kTableOutside);
+        static volatile LONG n = 0;
+        if (InterlockedIncrement(&n) <= 8)
+            lh::log("record: table 0x%llx outside the bound heaps (views 0x%llx +%llu, samplers 0x%llx +%llu)",
+                    (unsigned long long)handle, (unsigned long long)(s->viewHeap ? s->viewHeap->gpuStart : 0),
+                    (unsigned long long)(s->viewHeap ? (uint64_t)s->viewHeap->desc.NumDescriptors * s->viewHeap->increment : 0),
+                    (unsigned long long)(s->samplerHeap ? s->samplerHeap->gpuStart : 0),
+                    (unsigned long long)(s->samplerHeap ? (uint64_t)s->samplerHeap->desc.NumDescriptors * s->samplerHeap->increment : 0));
+    }
     return 0;
 }
 // VIctory draw.rs user_value / host_word, for what Lockhart can give today.
@@ -303,13 +338,14 @@ uint32_t user_word(ListState* s, const RootArgs& a, const lh::vsh::UserData& u) 
     }
 }
 // Sets pipeline, root signature, heaps, user data and root views. False: do not draw.
-bool prepare(void* self, bool compute) {
+bool prepare(void* self, bool compute, bool mesh = false) {
     ListState* s = list_state(self);
     ID3D12GraphicsCommandList* L = rl(self);
     if (!s->pipeline) { rec(kSkipNoPipeline); return false; }
     const TranslatedPipeline* tp = translated_pipeline(s->pipeline);
     if (!tp) { rec(kSkipStandIn); return false; }
     if (tp->compute != compute) { rec(kSkipWrongKind); return false; }
+    if (!compute && !mesh && !set_draw_topology(s, L, tp)) return false;
     auto* pso = (ID3D12PipelineState*)real_of(s->pipeline);
     if (!pso) { rec(kSkipStandIn); return false; }
     // Heaps first: with directly indexed heaps the root signature must be set after them.
@@ -365,7 +401,6 @@ bool prepare(void* self, bool compute) {
 void WINAPI Rec_DrawInstanced(void* self, UINT verts, UINT inst, UINT v0, UINT i0) {
     ListState* s = list_state(self);
     s->draws++;
-    if (!s->topologyOk) { rec(kSkipTopology); return; }
     if (!prepare(self, false)) return;
     rl(self)->DrawInstanced(verts, inst, v0, i0);
     rec(kDraws);
@@ -373,7 +408,6 @@ void WINAPI Rec_DrawInstanced(void* self, UINT verts, UINT inst, UINT v0, UINT i
 void WINAPI Rec_DrawIndexedInstanced(void* self, UINT idx, UINT inst, UINT start, INT base, UINT i0) {
     ListState* s = list_state(self);
     s->draws++;
-    if (!s->topologyOk) { rec(kSkipTopology); return; }
     if (!s->indexOk) { rec(kSkipIndexBuffer); return; }
     if (!prepare(self, false)) return;
     rl(self)->DrawIndexedInstanced(idx, inst, start, base, i0);
@@ -389,7 +423,7 @@ void WINAPI Rec_DispatchMesh(void* self, UINT x, UINT y, UINT z) {
     ListState* s = list_state(self);
     s->dispatches++;
     if (!s->list6) rl(self)->QueryInterface(__uuidof(ID3D12GraphicsCommandList6), (void**)&s->list6);
-    if (!s->list6 || !x || !y || !z || !prepare(self, false)) return;
+    if (!s->list6 || !x || !y || !z || !prepare(self, false, true)) return;
     s->list6->DispatchMesh(x, y, z);
     rec(kMeshes);
 }

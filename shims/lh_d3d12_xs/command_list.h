@@ -43,6 +43,7 @@ struct ListState {
     HeapData* viewHeap = nullptr;
     HeapData* samplerHeap = nullptr;
     bool topologyOk = false, indexOk = false;
+    uint32_t topology = 0, boundTopology = ~0u;  // the game's; the one set on the PC list
     void* boundPso = nullptr;
     void* boundRoot[2] = {};  // graphics, compute
     void* boundHeaps[2] = {};
@@ -51,6 +52,8 @@ struct ListState {
     void forget_bindings() {
         viewHeap = samplerHeap = nullptr;
         topologyOk = indexOk = false;
+        topology = 0;
+        boundTopology = ~0u;
         boundPso = nullptr;
         boundRoot[0] = boundRoot[1] = nullptr;
         boundHeaps[0] = boundHeaps[1] = nullptr;

@@ -33,6 +33,7 @@ struct TranslatedPipeline {
     ID3D12RootSignature* hostRoot = nullptr;
     void* titleRoot = nullptr;  // the title's (wrapped) root signature: user data comes from its arguments
     bool compute = false;
+    bool rects = false;  // has the rectangle-list geometry stage (draws topology 17 as triangle lists)
     std::vector<StageBinding> stages;
 };
 
@@ -112,6 +113,44 @@ const lh::vsh::HostShader* find_translation(const void* container, size_t size, 
     }
     ReleaseSRWLockExclusive(&g_txLock);
     return s;
+}
+
+// The rectangle-list geometry stage the exporter made for a vertex container
+// (`<digest>_rect.gs`, raw DXIL; VIctory emit::rect_list_gs), or nullptr.
+std::map<std::string, std::vector<uint8_t>*>* g_txRectGs;
+const std::vector<uint8_t>* find_rect_gs(const void* container, size_t size) {
+    uint8_t head[32];
+    if (!container || size < 32 || !safe_read_bytes(head, container, 32) || memcmp(head, "DXBC", 4) != 0) return nullptr;
+    std::string name = lh::vsh::file_name(head, false);
+    name.replace(name.size() - 4, 4, "_rect.gs");
+    AcquireSRWLockShared(&g_txLock);
+    if (g_txRectGs) {
+        auto it = g_txRectGs->find(name);
+        if (it != g_txRectGs->end()) {
+            auto* g = it->second;
+            ReleaseSRWLockShared(&g_txLock);
+            return g;
+        }
+    }
+    ReleaseSRWLockShared(&g_txLock);
+    auto* g = new std::vector<uint8_t>;
+    if (!read_whole_file(translated_dir() + L"\\" + std::wstring(name.begin(), name.end()), g) || g->size() < 32 ||
+        memcmp(g->data(), "DXBC", 4) != 0) {
+        delete g;
+        g = nullptr;
+        static volatile LONG n = 0;
+        if (InterlockedIncrement(&n) <= 8)
+            lh::log("translated shaders: %s not found - re-run `victory lockhart-export` with the rectangle patch", name.c_str());
+    }
+    AcquireSRWLockExclusive(&g_txLock);
+    if (!g_txRectGs) g_txRectGs = new std::map<std::string, std::vector<uint8_t>*>;
+    auto ins = g_txRectGs->emplace(name, g);
+    if (!ins.second) {
+        delete g;
+        g = ins.first->second;
+    }
+    ReleaseSRWLockExclusive(&g_txLock);
+    return g;
 }
 
 bool is_host_view(uint8_t slot, bool uav) {

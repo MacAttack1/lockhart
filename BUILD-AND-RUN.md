@@ -119,5 +119,9 @@ VIctory's translator (the `lockhart-export` branch of MacAttack1/VIctory-NVIDIA)
 2. Run it once on the laptop that will play (the card decides the form of some programs):
    `victory.exe lockhart-export "<your dump folder>" --out "<your dump folder>\_lockhart\translated"`
    It writes one `<digest>.vsh` per shader plus `manifest.txt`. Re-run after updating victory.exe.
+   It also writes `<digest>_rect.gs` for vertex programs: the geometry stage the console's
+   rectangle pipelines need. That needs the patch in `patches/victory-0001-rect-geometry-stage.patch`
+   on the `lockhart-export` branch (`git am` it in a VIctory-NVIDIA clone and push; the Actions run
+   then builds the new victory.exe). Without those files rectangle draws are skipped (logged).
 3. Lockhart loads them at pipeline creation (`LH_SHADERS=<folder>` overrides the location).
    `lockhart.log` says how many pipelines were created from translations.
