@@ -106,6 +106,7 @@ ID3D12Device* g_pcDevice;
 // DRED (enabled at device creation) adds the GPU page-fault address and, per command list, how
 // far the GPU got (auto-breadcrumbs); the debug layer's stored messages come last.
 void log_last_debug_messages(int count);
+void check_removed_after(const char* what, const void* desc, size_t descSize, ID3D12Resource* r);
 void report_removed(const char* where) {
     static volatile LONG once = 0;
     ID3D12Device* dev = g_pcDevice;
@@ -1075,7 +1076,11 @@ HRESULT WINAPI Resource_Map(void* self, UINT sub, const D3D12_RANGE* range, void
     ResourceData* d = res_of(self);
     if (d->committed) {
         if (!d->mappable) d->mappable = pc_can_map(d->real) ? 1 : 2;
-        if (d->mappable == 1) return d->real->Map(sub, range, out);
+        if (d->mappable == 1) {
+            HRESULT hr = d->real->Map(sub, range, out);
+            if (FAILED(hr)) report_removed("Map");
+            return hr;
+        }
         AcquireSRWLockExclusive(&g_mapLock);
         if (!d->cpu) {
             D3D12_RESOURCE_DESC rd = d->real->GetDesc();
@@ -1343,6 +1348,27 @@ ID3D12Resource* res_real(void* w) {
     return res_of(w)->real;
 }
 #include "present.h"
+// Right after a call that may have removed the device: if it did, say which call and with what,
+// then the full removal report. (Removals so far came from invalid Create*View calls, which
+// cannot return an error; the game only noticed at its next Map, with no trace of the cause.)
+void check_removed_after(const char* what, const void* desc, size_t descSize, ID3D12Resource* r) {
+    ID3D12Device* dev = g_pcDevice;
+    if (!dev || dev->GetDeviceRemovedReason() == S_OK) return;
+    static volatile LONG once = 0;
+    if (InterlockedExchange(&once, 1)) return;
+    char hex[260] = "";
+    const uint8_t* b = (const uint8_t*)desc;
+    for (size_t i = 0, o = 0; b && i < descSize && o + 3 < sizeof(hex); i++) o += snprintf(hex + o, sizeof(hex) - o, "%02x", b[i]);
+    if (r) {
+        D3D12_RESOURCE_DESC rd = r->GetDesc();
+        lh::log("d3d12: the device was removed by %s (view desc %s) on a resource dim %d, %llux%ux%u, format %d, %u mips, flags 0x%x",
+                what, b ? hex : "(none)", (int)rd.Dimension, rd.Width, rd.Height, (unsigned)rd.DepthOrArraySize, (int)rd.Format,
+                (unsigned)rd.MipLevels, (unsigned)rd.Flags);
+    } else {
+        lh::log("d3d12: the device was removed by %s (desc %s, no resource)", what, b ? hex : "(none)");
+    }
+    report_removed(what);
+}
 void log_view(const char* what, void* res, const void* desc, size_t descSize, uint64_t dest) {
     static volatile LONG n = 0;
     if (InterlockedIncrement(&n) > 40) return;
@@ -1363,6 +1389,7 @@ void WINAPI Device_CreateConstantBufferView(void* self, const D3D12_CONSTANT_BUF
         if (!pc.BufferLocation) pc.SizeInBytes = 0;
     }
     data<DeviceData>(self)->real->CreateConstantBufferView(desc ? &pc : nullptr, h);
+    check_removed_after("#17 CreateConstantBufferView", desc ? &pc : nullptr, sizeof(pc), nullptr);
 }
 // An SRV/UAV description the PC runtime would reject for this resource. D3D12 cannot return an
 // error from Create*View, so an incompatible view dimension makes it REMOVE THE DEVICE
@@ -1531,6 +1558,7 @@ void WINAPI Device_CreateShaderResourceView(void* self, void* res, const D3D12_S
         }
     }
     data<DeviceData>(self)->real->CreateShaderResourceView(rr, use, h);
+    check_removed_after("#18 CreateShaderResourceView", use, use ? sizeof(*use) : 0, rr);
 }
 void WINAPI Device_CreateUnorderedAccessView(void* self, void* res, void* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
                                              uint64_t dest) {
@@ -1565,6 +1593,7 @@ void WINAPI Device_CreateUnorderedAccessView(void* self, void* res, void* counte
         }
     }
     data<DeviceData>(self)->real->CreateUnorderedAccessView(rr, res_real(counter), use, h);
+    check_removed_after("#19 CreateUnorderedAccessView", use, use ? sizeof(*use) : 0, rr);
 }
 void WINAPI Device_CreateRenderTargetView(void* self, void* res, const D3D12_RENDER_TARGET_VIEW_DESC* desc, uint64_t dest) {
     log_view("#20 CreateRenderTargetView", res, desc, desc ? sizeof(*desc) : 0, dest);
@@ -1585,6 +1614,7 @@ void WINAPI Device_CreateRenderTargetView(void* self, void* res, const D3D12_REN
         }
     }
     data<DeviceData>(self)->real->CreateRenderTargetView(res_real(res), use, h);
+    check_removed_after("#20 CreateRenderTargetView", use, use ? sizeof(*use) : 0, res_real(res));
 }
 void WINAPI Device_CreateDepthStencilView(void* self, void* res, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc, uint64_t dest) {
     log_view("#21 CreateDepthStencilView", res, desc, desc ? sizeof(*desc) : 0, dest);
@@ -1617,12 +1647,14 @@ void WINAPI Device_CreateDepthStencilView(void* self, void* res, const D3D12_DEP
         }
     }
     data<DeviceData>(self)->real->CreateDepthStencilView(res_real(res), use, h);
+    check_removed_after("#21 CreateDepthStencilView", use, use ? sizeof(*use) : 0, res_real(res));
 }
 void WINAPI Device_CreateSampler(void* self, const D3D12_SAMPLER_DESC* desc, uint64_t dest) {
     log_view("#22 CreateSampler", nullptr, desc, desc ? sizeof(*desc) : 0, dest);
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     if (!dest_ok(dest, h, "sampler") || !desc) return;
     data<DeviceData>(self)->real->CreateSampler(desc, h);
+    check_removed_after("#22 CreateSampler", desc, sizeof(*desc), nullptr);
 }
 void WINAPI Device_CopyDescriptorsSimple(void* self, UINT count, uint64_t dest, uint64_t src, UINT type) {
     static volatile LONG n = 0;
@@ -1631,6 +1663,7 @@ void WINAPI Device_CopyDescriptorsSimple(void* self, UINT count, uint64_t dest, 
     D3D12_CPU_DESCRIPTOR_HANDLE d, s;
     if (!dest_ok(dest, d, "copy") || !dest_ok(src, s, "copy (source)")) return;
     data<DeviceData>(self)->real->CopyDescriptorsSimple(count, d, s, pc_heap_type(type));
+    check_removed_after("#24 CopyDescriptorsSimple", nullptr, 0, nullptr);
 }
 void WINAPI Device_CopyDescriptors(void* self, UINT nd, const uint64_t* dStarts, const UINT* dSizes, UINT ns,
                                    const uint64_t* sStarts, const UINT* sSizes, UINT type) {
@@ -1642,6 +1675,7 @@ void WINAPI Device_CopyDescriptors(void* self, UINT nd, const uint64_t* dStarts,
     for (UINT i = 0; i < ns; i++)
         if (!dest_ok(sStarts[i], s[i], "copy (source)")) return;
     data<DeviceData>(self)->real->CopyDescriptors(nd, d.data(), dSizes, ns, s.data(), sSizes, pc_heap_type(type));
+    check_removed_after("#23 CopyDescriptors", nullptr, 0, nullptr);
 }
 
 // device #70 (Xbox): create a shader resource view of memory given by GPU address rather than
@@ -1710,6 +1744,7 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
         }
     }
     data<DeviceData>(self)->real->CreateShaderResourceView(r, &v, h);
+    check_removed_after("#70 CreateShaderResourceView (at address)", &v, sizeof(v), r);
 }
 
 // device #25 GetResourceAllocationInfo(visibleMask, count, descs) -> struct (Xbox ABI: the
@@ -1928,6 +1963,7 @@ void WINAPI Device_CreateSamplerX(void* self, const uint8_t* x, uint64_t dest) {
     d.MaxLOD = fclamp(f32(0x28), d.MinLOD, 3.4e38f, 3.4e38f);
     for (int i = 0; i < 4; i++) d.BorderColor[i] = fclamp(f32(0x44 + 4 * i), -1e6f, 1e6f, 0.f);
     data<DeviceData>(self)->real->CreateSampler(&d, h);
+    check_removed_after("#61 CreateSamplerX", &d, sizeof(d), nullptr);
 }
 
 // ------------------------------------------------------------------ pipeline states
