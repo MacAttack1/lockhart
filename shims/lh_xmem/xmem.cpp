@@ -911,6 +911,22 @@ static int __cdecl hook_remove(const char* name) {
     return r;
 }
 
+// The game's own window ("Americas", GTA VI's internal name - not a separate launcher) never
+// pumps messages on PC; Lockhart shows frames in a window of its own (d3d12_xs present.h). Keep
+// the game's window from ever appearing: it is created without WS_VISIBLE and ShowWindow on it
+// does nothing (the game still gets a real window handle, so nothing else changes).
+static HWND WINAPI hook_CreateWindowExA(DWORD ex, LPCSTR cls, LPCSTR title, DWORD style, int x, int y, int w, int h,
+                                        HWND parent, HMENU menu, HINSTANCE inst, LPVOID param) {
+    if (!parent) style &= ~WS_VISIBLE;
+    HWND r = CreateWindowExA(ex, cls, title, style, x, y, w, h, parent, menu, inst, param);
+    lh::log("game window \"%s\" created hidden (%p) - frames show in Lockhart's window", title ? title : "", (void*)r);
+    return r;
+}
+static BOOL WINAPI hook_ShowWindow(HWND hwnd, int cmd) {
+    if (cmd != SW_HIDE && !GetParent(hwnd)) return FALSE;  // "was hidden before" - and stays hidden
+    return ShowWindow(hwnd, cmd);
+}
+
 // Point the game's imported memory, library-loading and file functions at our hooks.
 static void patch_game_imports() {
     struct Hook { const char* name; void* fn; };
@@ -931,6 +947,8 @@ static void patch_game_imports() {
         {"GetDiskFreeSpaceExW", (void*)hook_GetDiskFreeSpaceExW},
         {"_wstat64", (void*)hook_wstat64},
         {"remove", (void*)hook_remove},
+        {"CreateWindowExA", (void*)hook_CreateWindowExA},
+        {"ShowWindow", (void*)hook_ShowWindow},
     };
     auto mod = (uint8_t*)GetModuleHandleW(nullptr);
     auto dos = (IMAGE_DOS_HEADER*)mod;
@@ -941,7 +959,8 @@ static void patch_game_imports() {
     for (auto d = (IMAGE_IMPORT_DESCRIPTOR*)(mod + dir.VirtualAddress); d->Name; d++) {
         const char* dll = (const char*)(mod + d->Name);
         if (_strnicmp(dll, "api-ms-win-core-", 16) != 0 && _stricmp(dll, "kernel32.dll") != 0 &&
-            _stricmp(dll, "api-ms-win-crt-filesystem-l1-1-0.dll") != 0)
+            _stricmp(dll, "api-ms-win-crt-filesystem-l1-1-0.dll") != 0 &&
+            _strnicmp(dll, "ext-ms-win-rtcore-ntuser-window-", 32) != 0 && _stricmp(dll, "user32.dll") != 0)
             continue;
         auto names = (IMAGE_THUNK_DATA64*)(mod + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
         auto iat = (IMAGE_THUNK_DATA64*)(mod + d->FirstThunk);

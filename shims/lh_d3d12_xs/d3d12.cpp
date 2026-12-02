@@ -845,9 +845,35 @@ const DepthFormat* depth_by_typeless(UINT f) {
         if (d.typeless == f) return &d;
     return nullptr;
 }
+// Xbox-only DXGI formats (d3d12_x.h / dxgiformat_x.h extensions after the PC list) -> the
+// nearest PC format. Seen: 118 (D16_UNORM_S8_UINT) as a 1024x1024 depth target - PC calls the
+// number "unrecognized", the fallback failed and the game asserted (game+0x131a2ad).
+//   116 R10G10B10_7E3_A2_FLOAT, 117 R10G10B10_6E4_A2_FLOAT -> R16G16B16A16_FLOAT (HDR colour)
+//   118 D16_UNORM_S8_UINT -> D24_UNORM_S8_UINT, 119 R16_UNORM_X8_TYPELESS -> R24_UNORM_X8_TYPELESS,
+//   120 X16_TYPELESS_G8_UINT -> X24_TYPELESS_G8_UINT
+//   189 R10G10B10_SNORM_A2_UNORM -> R10G10B10A2_UNORM, 190 R4G4_UNORM -> R8G8_UNORM
+// The texel size can differ; such textures live in their own PC memory, not the console's.
+UINT pc_format(UINT f) {
+    switch (f) {
+        case 116: case 117: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case 118: return DXGI_FORMAT_D24_UNORM_S8_UINT;
+        case 119: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        case 120: return DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+        case 189: return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case 190: return DXGI_FORMAT_R8G8_UNORM;
+        default: return f;
+    }
+}
+void note_xbox_format(UINT f) {
+    static volatile LONG seen[256] = {};
+    if (f < 256 && pc_format(f) != f && InterlockedExchange(&seen[f], 1) == 0)
+        lh::log("  Xbox-only format %u -> PC format %u", f, pc_format(f));
+}
 // The description a texture is created with on PC (every creation path and size query).
 void host_texture_desc(D3D12_RESOURCE_DESC& d) {
     if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return;
+    note_xbox_format((UINT)d.Format);
+    d.Format = (DXGI_FORMAT)pc_format((UINT)d.Format);
     // Xbox swizzle modes (0x100 | mode) and the 64 KB swizzles PC drivers rarely support.
     if (d.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN) d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     if (d.SampleDesc.Count == 0) d.SampleDesc.Count = 1, d.SampleDesc.Quality = 0;
@@ -894,6 +920,19 @@ void host_texture_desc(D3D12_RESOURCE_DESC& d) {
     if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !(d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
         if (const DepthFormat* df = depth_by_depth((UINT)d.Format)) d.Format = (DXGI_FORMAT)df->typeless;
 }
+// The optimized clear value for a PC texture: only for render-target/depth textures, in the
+// format PC expects (Xbox-only formats mapped; a depth texture made typeless takes its depth
+// format). nullptr when there should be none.
+const D3D12_CLEAR_VALUE* host_clear(const D3D12_CLEAR_VALUE* clear, const D3D12_RESOURCE_DESC& pc, D3D12_CLEAR_VALUE* tmp) {
+    if (!clear || pc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+        !(pc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
+        return nullptr;
+    *tmp = *clear;
+    tmp->Format = (DXGI_FORMAT)pc_format((UINT)clear->Format);
+    if (const DepthFormat* df = depth_by_typeless((UINT)pc.Format)) tmp->Format = (DXGI_FORMAT)df->depth;
+    else if (is_typeless((UINT)tmp->Format) || tmp->Format == DXGI_FORMAT_UNKNOWN) return nullptr;
+    return tmp;
+}
 void log_last_debug_messages(int count) {
     ID3D12InfoQueue* q = nullptr;
     if (!g_pcDevice || FAILED(g_pcDevice->QueryInterface(__uuidof(ID3D12InfoQueue), (void**)&q))) return;
@@ -919,6 +958,8 @@ void note_format_fix(const char* kind, UINT view, UINT own, UINT used) {
 }
 // The format a view of `r` must use. kind: 'S' SRV, 'U' UAV, 'R' RTV, 'D' DSV.
 UINT host_view_format(ID3D12Resource* r, UINT view, char kind) {
+    note_xbox_format(view);
+    view = pc_format(view);
     if (!r) return view;
     D3D12_RESOURCE_DESC rd = r->GetDesc();
     if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return view;
@@ -1058,8 +1099,8 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
         ID3D12Heap* heap = heap_for_section(dev, section);
         if (!heap) why = "no GPU heap could be opened over the section";
         else {
-            hr = dev->CreatePlacedResource(heap, offset, &pc, D3D12_RESOURCE_STATE_COMMON,
-                                           desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? nullptr : clear,
+            D3D12_CLEAR_VALUE cv;
+            hr = dev->CreatePlacedResource(heap, offset, &pc, D3D12_RESOURCE_STATE_COMMON, host_clear(clear, pc, &cv),
                                            __uuidof(ID3D12Resource), (void**)&r);
             if (FAILED(hr)) {
                 lh::log("  PC CreatePlacedResource failed 0x%08lX (section offset 0x%llx)", (unsigned long)hr, offset);
@@ -1083,8 +1124,8 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
         D3D12_RESOURCE_DESC cd = pc;
         cd.Flags = (D3D12_RESOURCE_FLAGS)(cd.Flags & ~D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
         if (cd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) cd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &cd, D3D12_RESOURCE_STATE_COMMON,
-                                          desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? nullptr : clear,
+        D3D12_CLEAR_VALUE cv;
+        hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &cd, D3D12_RESOURCE_STATE_COMMON, host_clear(clear, cd, &cv),
                                           __uuidof(ID3D12Resource), (void**)&r);
         if (FAILED(hr)) {
             lh::log("  fallback CreateCommittedResource failed 0x%08lX", (unsigned long)hr);
@@ -1706,11 +1747,13 @@ HRESULT make_committed(void* self, const D3D12_HEAP_PROPERTIES* props, UINT heap
                                                                         : D3D12_RESOURCE_STATE_COMMON;
     UINT flags = heapFlags & ~0x8u;  // ALLOW_DISPLAY: Lockhart presents through its own swap chain
     ID3D12Resource* r = nullptr;
-    HRESULT hr = dev->CreateCommittedResource(&hp, (D3D12_HEAP_FLAGS)flags, &rd, state, rtds ? clear : nullptr,
+    D3D12_CLEAR_VALUE cv;
+    const D3D12_CLEAR_VALUE* useClear = rtds ? host_clear(clear, rd, &cv) : nullptr;
+    HRESULT hr = dev->CreateCommittedResource(&hp, (D3D12_HEAP_FLAGS)flags, &rd, state, useClear,
                                               __uuidof(ID3D12Resource), (void**)&r);
     if (FAILED(hr) && rd.Alignment) {
         rd.Alignment = 0;
-        hr = dev->CreateCommittedResource(&hp, (D3D12_HEAP_FLAGS)flags, &rd, state, rtds ? clear : nullptr,
+        hr = dev->CreateCommittedResource(&hp, (D3D12_HEAP_FLAGS)flags, &rd, state, useClear,
                                           __uuidof(ID3D12Resource), (void**)&r);
     }
     static volatile LONG logs = 0;
@@ -2171,6 +2214,16 @@ HRESULT create_translated_graphics(void* self, const D3D12_PIPELINE_STATE_STREAM
     // Xbox-only pipeline flags are invalid on PC.
     for (const StreamSub& sub : subs)
         if (sub.type == 20) memset(s.data() + sub.payload, 0, 4);
+    // Xbox-only render-target / depth formats -> PC ones (as the textures themselves).
+    for (const StreamSub& sub : subs) {
+        if (sub.type == 15) {  // D3D12_RT_FORMAT_ARRAY: 8 formats, then the count
+            uint32_t* f = (uint32_t*)(s.data() + sub.payload);
+            for (int i = 0; i < 8; i++) f[i] = pc_format(f[i]);
+        } else if (sub.type == 16) {
+            uint32_t* f = (uint32_t*)(s.data() + sub.payload);
+            *f = pc_format(*f);
+        }
+    }
     ID3D12PipelineState* real = nullptr;
     D3D12_PIPELINE_STATE_STREAM_DESC pd{s.size(), s.data()};
     HRESULT hr = device2(self)->CreatePipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&real);
