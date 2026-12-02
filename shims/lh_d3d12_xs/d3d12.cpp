@@ -107,6 +107,10 @@ ID3D12Device* g_pcDevice;
 // far the GPU got (auto-breadcrumbs); the debug layer's stored messages come last.
 void log_last_debug_messages(int count);
 void check_removed_after(const char* what, const void* desc, size_t descSize, ID3D12Resource* r);
+bool recording_on();                                                         // record.h
+void note_view_resource(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* r);  // record.h
+void record_report(LONG64 presents);                                        // record.h
+void copy_view_resource(D3D12_CPU_DESCRIPTOR_HANDLE to, D3D12_CPU_DESCRIPTOR_HANDLE from);  // record.h
 void report_removed(const char* where) {
     static volatile LONG once = 0;
     ID3D12Device* dev = g_pcDevice;
@@ -175,6 +179,8 @@ struct DeviceData {
 struct QueueData {
     ID3D12CommandQueue* real;
     D3D12_COMMAND_QUEUE_DESC desc;
+    ID3D12Fence* done;            // record.h: each submission is waited for (made on first use)
+    volatile LONG64 doneValue;
 };
 struct FenceData {
     ID3D12Fence* real;
@@ -323,7 +329,10 @@ void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd
 HRESULT WINAPI Queue_PresentX(void* self, UINT planes, const void* params, const void*) {
     LONG64 k = InterlockedIncrement64(&g_presents);
     report_removed("PresentX");  // cheap when the device is fine
-    if (k == 1 || k == 60 || k == 600 || k % 3600 == 0) lh::log("queue #32 PresentX #%lld (%u planes)", (long long)k, planes);
+    if (k == 1 || k == 60 || k == 600 || k % 3600 == 0) {
+        lh::log("queue #32 PresentX #%lld (%u planes)", (long long)k, planes);
+        record_report(k);
+    }
     // Plane 0 = { UINT64 token; UINT count; ID3D12Resource* const* resources; ... }
     struct Plane { uint64_t token; uint32_t count; void* const* resources; };
     void* frame = nullptr;
@@ -520,7 +529,25 @@ void WINAPI Queue_ExecuteCommandLists(void* self, UINT count, void* const* lists
     ID3D12CommandList* real[64];
     UINT n = count < 64 ? count : 64;
     for (UINT i = 0; i < n; i++) real[i] = (ID3D12CommandList*)real_of(lists[i]);
-    data<QueueData>(self)->real->ExecuteCommandLists(n, real);
+    QueueData* q = data<QueueData>(self);
+    q->real->ExecuteCommandLists(n, real);
+    // With the game's work on the GPU (record.h), its bottom-of-pipe writes below tell it that
+    // work is finished - so it must be: wait for the submission first (VIctory waits for every
+    // submission too). A removed device completes every fence, so this cannot hang forever.
+    if (recording_on() && g_pcDevice) {
+        if (!q->done) {
+            ID3D12Fence* f = nullptr;
+            if (SUCCEEDED(g_pcDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&f)) &&
+                InterlockedCompareExchangePointer((void* volatile*)&q->done, f, nullptr) != nullptr)
+                f->Release();
+        }
+        if (q->done) {
+            const UINT64 v = (UINT64)InterlockedIncrement64(&q->doneValue);
+            q->real->Signal(q->done, v);
+            if (q->done->GetCompletedValue() < v) q->done->SetEventOnCompletion(v, nullptr);  // blocks until done
+            report_removed("ExecuteCommandLists (after the GPU ran the game's work)");
+        }
+    }
     // The lists' bottom-of-pipe writes and memory copies, in order (command_list.h).
     for (UINT i = 0; i < n; i++) run_deferred(lists[i]);
 }
@@ -922,6 +949,12 @@ void host_texture_desc(D3D12_RESOURCE_DESC& d) {
     }
     if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !(d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
         if (const DepthFormat* df = depth_by_depth((UINT)d.Format)) d.Format = (DXGI_FORMAT)df->typeless;
+    // record.h: render targets and UAV textures stay in COMMON and are promoted to any use
+    // (VIctory keeps host textures in COMMON and ignores the title's layouts). PC allows that
+    // only without depth and multisampling; those textures are moved by record.h instead.
+    if (recording_on() && (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) &&
+        !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && d.SampleDesc.Count == 1)
+        d.Flags = (D3D12_RESOURCE_FLAGS)(d.Flags | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
 }
 // The optimized clear value for a PC texture: only for render-target/depth textures, in the
 // format PC expects (Xbox-only formats mapped; a depth texture made typeless takes its depth
@@ -1636,6 +1669,7 @@ void WINAPI Device_CreateRenderTargetView(void* self, void* res, const D3D12_REN
         }
     }
     data<DeviceData>(self)->real->CreateRenderTargetView(res_real(res), use, h);
+    note_view_resource(h, res_real(res));
     check_removed_after("#20 CreateRenderTargetView", use, use ? sizeof(*use) : 0, res_real(res));
 }
 void WINAPI Device_CreateDepthStencilView(void* self, void* res, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc, uint64_t dest) {
@@ -1669,6 +1703,7 @@ void WINAPI Device_CreateDepthStencilView(void* self, void* res, const D3D12_DEP
         }
     }
     data<DeviceData>(self)->real->CreateDepthStencilView(res_real(res), use, h);
+    note_view_resource(h, res_real(res));
     check_removed_after("#21 CreateDepthStencilView", use, use ? sizeof(*use) : 0, res_real(res));
 }
 void WINAPI Device_CreateSampler(void* self, const D3D12_SAMPLER_DESC* desc, uint64_t dest) {
@@ -1685,6 +1720,10 @@ void WINAPI Device_CopyDescriptorsSimple(void* self, UINT count, uint64_t dest, 
     D3D12_CPU_DESCRIPTOR_HANDLE d, s;
     if (!dest_ok(dest, d, "copy") || !dest_ok(src, s, "copy (source)")) return;
     data<DeviceData>(self)->real->CopyDescriptorsSimple(count, d, s, pc_heap_type(type));
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) {
+        const UINT inc = data<DeviceData>(self)->real->GetDescriptorHandleIncrementSize(pc_heap_type(type));
+        for (UINT i = 0; i < count; i++) copy_view_resource({d.ptr + (SIZE_T)i * inc}, {s.ptr + (SIZE_T)i * inc});
+    }
     check_removed_after("#24 CopyDescriptorsSimple", nullptr, 0, nullptr);
 }
 void WINAPI Device_CopyDescriptors(void* self, UINT nd, const uint64_t* dStarts, const UINT* dSizes, UINT ns,
@@ -1697,6 +1736,16 @@ void WINAPI Device_CopyDescriptors(void* self, UINT nd, const uint64_t* dStarts,
     for (UINT i = 0; i < ns; i++)
         if (!dest_ok(sStarts[i], s[i], "copy (source)")) return;
     data<DeviceData>(self)->real->CopyDescriptors(nd, d.data(), dSizes, ns, s.data(), sSizes, pc_heap_type(type));
+    if ((type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) && dSizes && sSizes) {
+        // The descriptors in order, as PC copies them: source ranges run into destination ranges.
+        const UINT inc = data<DeviceData>(self)->real->GetDescriptorHandleIncrementSize(pc_heap_type(type));
+        UINT di = 0, dk = 0;
+        for (UINT si = 0; si < ns && di < nd; si++)
+            for (UINT sk = 0; sk < sSizes[si] && di < nd; sk++) {
+                copy_view_resource({d[di].ptr + (SIZE_T)dk * inc}, {s[si].ptr + (SIZE_T)sk * inc});
+                if (++dk >= dSizes[di]) di++, dk = 0;
+            }
+    }
     check_removed_after("#23 CopyDescriptors", nullptr, 0, nullptr);
 }
 
@@ -1855,7 +1904,7 @@ D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Device_GetResourceAllocationInfo(D3D12_RE
 // Both become a plain PC committed resource. Buffers keep their real GPU address, which is also
 // entered in the address table so views and commands that use it translate to itself.
 HRESULT make_committed(void* self, const D3D12_HEAP_PROPERTIES* props, UINT heapFlags, const D3D12_RESOURCE_DESC* desc,
-                       const D3D12_CLEAR_VALUE* clear, void** out, const char* who, bool accountInGameMemory) {
+                       UINT /*xboxLayout*/, const D3D12_CLEAR_VALUE* clear, void** out, const char* who, bool accountInGameMemory) {
     if (!out || !props || !desc) return E_POINTER;
     *out = nullptr;
     ID3D12Device* dev = data<DeviceData>(self)->real;
@@ -1923,14 +1972,14 @@ HRESULT make_committed(void* self, const D3D12_HEAP_PROPERTIES* props, UINT heap
     return S_OK;
 }
 HRESULT WINAPI Device_CreateCommittedResource(void* self, const D3D12_HEAP_PROPERTIES* props, UINT flags,
-                                              const D3D12_RESOURCE_DESC* desc, UINT, const D3D12_CLEAR_VALUE* clear,
+                                              const D3D12_RESOURCE_DESC* desc, UINT state, const D3D12_CLEAR_VALUE* clear,
                                               REFIID, void** out) {
-    return make_committed(self, props, flags, desc, clear, out, "#27", false);
+    return make_committed(self, props, flags, desc, state, clear, out, "#27", false);
 }
 HRESULT WINAPI Device_CreateCommittedResource3X(void* self, const D3D12_HEAP_PROPERTIES* props, UINT flags,
-                                                const D3D12_RESOURCE_DESC* desc, UINT, const D3D12_CLEAR_VALUE* clear,
+                                                const D3D12_RESOURCE_DESC* desc, UINT state, const D3D12_CLEAR_VALUE* clear,
                                                 void*, UINT, const void*, REFIID, void** out) {
-    return make_committed(self, props, flags, desc, clear, out, "#127", true);
+    return make_committed(self, props, flags, desc, state, clear, out, "#127", true);
 }
 
 // device #4 SetPrivateData(guid, size, data) - PC; forwarded.
@@ -2247,6 +2296,7 @@ std::vector<uint8_t>* pc_container(const uint8_t* src, size_t size) {
 }
 
 #include "translated_host.h"
+#include "record.h"
 
 // The subobjects of a PC-layout pipeline stream: (type, payload offset). False if the layout
 // is not one the PC knows.
@@ -2862,6 +2912,7 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         g_listVt = lh::probe_vtable_copy();
         g_listVt[6] = (void*)&Object_SetName;
         install_list_methods(g_listVt);  // command_list.h
+        install_record_methods(g_listVt);  // record.h (LH_DRAW=0: counted only)
         g_fenceVt = lh::probe_vtable_copy();
         g_fenceVt[6] = (void*)&Object_SetName;
         g_fenceVt[8] = (void*)&Fence_GetCompletedValue;

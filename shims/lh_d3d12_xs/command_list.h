@@ -21,6 +21,8 @@ struct DeferredOp {
     uint64_t dst, src_or_value, len;
 };
 
+struct HeapData;
+
 struct RootArgs {
     uint64_t tables[64];      // GPU descriptor handles
     uint64_t views[64];       // GPU virtual addresses (CBV/SRV/UAV root views)
@@ -37,6 +39,23 @@ struct ListState {
     std::vector<std::pair<uint8_t*, size_t>> blocks;
     size_t block = 0, used = 0;
     uint64_t draws = 0, dispatches = 0, copies = 0, clears = 0, barriers = 0;
+    // record.h: what the PC list has bound, and the textures Lockhart moved out of COMMON.
+    HeapData* viewHeap = nullptr;
+    HeapData* samplerHeap = nullptr;
+    bool topologyOk = false, indexOk = false;
+    void* boundPso = nullptr;
+    void* boundRoot[2] = {};  // graphics, compute
+    void* boundHeaps[2] = {};
+    ID3D12GraphicsCommandList6* list6 = nullptr;
+    std::vector<std::pair<ID3D12Resource*, UINT>> states;
+    void forget_bindings() {
+        viewHeap = samplerHeap = nullptr;
+        topologyOk = indexOk = false;
+        boundPso = nullptr;
+        boundRoot[0] = boundRoot[1] = nullptr;
+        boundHeaps[0] = boundHeaps[1] = nullptr;
+        states.clear();
+    }
 };
 
 ListState* list_state(void* self) {
@@ -51,6 +70,7 @@ HRESULT list_reset_common(void* self, void* allocator) {
     ListState* s = list_state(self);
     s->ops.clear();
     s->pipeline = nullptr;
+    s->forget_bindings();
     s->block = 0;
     s->used = 0;
     HRESULT hr = data<ListData>(self)->real->Reset((ID3D12CommandAllocator*)real_of(allocator), nullptr);
@@ -87,6 +107,7 @@ void WINAPI List_ClearState(void* self, void* pso) {
     ListState* s = list_state(self);
     s->pipeline = pso;
     s->graphicsRoot = s->computeRoot = nullptr;
+    s->forget_bindings();  // record.h binds everything again at the next draw
 }
 // #25 SetPipelineState
 void WINAPI List_SetPipelineState(void* self, void* pso) { list_state(self)->pipeline = pso; }
