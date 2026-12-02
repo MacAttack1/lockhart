@@ -983,6 +983,8 @@ struct ResourceData {
     uint64_t xboxAddress;  // what the game believes is the resource's GPU address
     D3D12_RESOURCE_DESC desc;
     bool committed;        // PC-owned memory (Map goes to the real resource)
+    void* cpu;             // committed but not CPU-mappable on PC: the memory Map hands out
+    int mappable;          // committed: 0 not asked yet, 1 PC can Map it, 2 it cannot (objects start zeroed)
 };
 void** g_resourceVt;
 SRWLOCK g_heapLock = SRWLOCK_INIT;
@@ -1050,14 +1052,59 @@ ID3D12Heap* heap_for_section(ID3D12Device* dev, HANDLE section) {
 }
 
 ResourceData* res_of(void* w) { return data<ResourceData>(w); }
+// On the console every resource lives in memory the CPU can see, so the game Maps default-heap
+// buffers and textures too. On PC, Map of a default-heap resource (or of a texture with the
+// usual unknown layout) is invalid - and it removed the device (the game then asserted on
+// 0x887A0005 at game+0xba37b8). Such resources get CPU memory of their own instead: the game
+// memory the Xbox runtime would have used (#127 accounts it) or a private block.
+// shortcut: what the game writes there does not reach the GPU copy yet (as with the other
+// resources that live in separate GPU memory).
+SRWLOCK g_mapLock = SRWLOCK_INIT;
+UINT subresource_count(const D3D12_RESOURCE_DESC& d);
+bool pc_can_map(ID3D12Resource* r) {
+    D3D12_HEAP_PROPERTIES hp{};
+    D3D12_HEAP_FLAGS hf{};
+    if (FAILED(r->GetHeapProperties(&hp, &hf))) return false;
+    D3D12_RESOURCE_DESC d = r->GetDesc();
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && d.Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR) return false;
+    if (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_READBACK) return true;
+    if (hp.Type == D3D12_HEAP_TYPE_CUSTOM) return hp.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+    return false;
+}
 HRESULT WINAPI Resource_Map(void* self, UINT sub, const D3D12_RANGE* range, void** out) {
-    if (res_of(self)->committed) return res_of(self)->real->Map(sub, range, out);
+    ResourceData* d = res_of(self);
+    if (d->committed) {
+        if (!d->mappable) d->mappable = pc_can_map(d->real) ? 1 : 2;
+        if (d->mappable == 1) return d->real->Map(sub, range, out);
+        AcquireSRWLockExclusive(&g_mapLock);
+        if (!d->cpu) {
+            D3D12_RESOURCE_DESC rd = d->real->GetDesc();
+            UINT64 bytes = rd.Width;
+            if (rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && g_pcDevice)
+                g_pcDevice->GetCopyableFootprints(&rd, 0, subresource_count(rd), 0, nullptr, nullptr, nullptr, &bytes);
+            d->cpu = VirtualAlloc(nullptr, (SIZE_T)((bytes + 0xFFFF) & ~0xFFFFull), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            static volatile LONG n = 0;
+            if (InterlockedIncrement(&n) <= 10)
+                lh::log("Map of a resource PC cannot map (dim %d, %llu bytes) -> CPU memory %p", (int)rd.Dimension, bytes, d->cpu);
+        }
+        ReleaseSRWLockExclusive(&g_mapLock);
+        if (!d->cpu) return E_OUTOFMEMORY;
+        UINT64 at = 0;
+        D3D12_RESOURCE_DESC rd = d->real->GetDesc();
+        if (sub && rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && g_pcDevice) {
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+            g_pcDevice->GetCopyableFootprints(&rd, sub, 1, 0, &fp, nullptr, nullptr, nullptr);
+            at = fp.Offset;
+        }
+        if (out) *out = (uint8_t*)d->cpu + at;
+        return S_OK;
+    }
     // The game's own view of the memory is the resource: hand back its address.
     if (out) *out = (void*)res_of(self)->xboxAddress;
     return S_OK;
 }
 void WINAPI Resource_Unmap(void* self, UINT sub, const D3D12_RANGE* range) {
-    if (res_of(self)->committed) res_of(self)->real->Unmap(sub, range);
+    if (res_of(self)->committed && res_of(self)->mappable == 1) res_of(self)->real->Unmap(sub, range);
 }
 D3D12_RESOURCE_DESC* WINAPI Resource_GetDesc(D3D12_RESOURCE_DESC* ret, void* self) {  // struct return, Xbox-style
     order_sret(ret, self);
