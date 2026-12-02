@@ -1274,6 +1274,59 @@ void WINAPI Device_CreateConstantBufferView(void* self, const D3D12_CONSTANT_BUF
     }
     data<DeviceData>(self)->real->CreateConstantBufferView(desc ? &pc : nullptr, h);
 }
+// An SRV/UAV description the PC runtime would reject for this resource. D3D12 cannot return an
+// error from Create*View, so an incompatible view dimension makes it REMOVE THE DEVICE
+// (DXGI_ERROR_INVALID_CALL; seen after ~3 minutes in, as streaming started: "The ViewDimension
+// in the View Desc is incompatible with the type of the Resource"). Such views become null
+// descriptors of the same kind instead, which read as zero.
+bool view_dimension_fits(const D3D12_RESOURCE_DESC& rd, UINT viewDim, bool uav) {
+    const bool ms = rd.SampleDesc.Count > 1;
+    switch (rd.Dimension) {
+        case D3D12_RESOURCE_DIMENSION_BUFFER: return viewDim == 1;  // BUFFER is 1 for SRV and UAV
+        case D3D12_RESOURCE_DIMENSION_TEXTURE1D: return viewDim == 2 || viewDim == 3;
+        case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+            if (uav) return viewDim == 4 || viewDim == 5 || ((viewDim == 6 || viewDim == 7) && ms);  // 2D, 2D array, 2DMS(+array)
+            if (viewDim == 6 || viewDim == 7) return ms;                     // 2DMS, 2DMS array
+            if (viewDim == 4 || viewDim == 5) return !ms;                    // 2D, 2D array
+            if (viewDim == 9) return !ms && rd.DepthOrArraySize >= 6;        // cube
+            if (viewDim == 10) return !ms && rd.DepthOrArraySize >= 6;       // cube array
+            return false;
+        case D3D12_RESOURCE_DIMENSION_TEXTURE3D: return uav ? viewDim == 8 : viewDim == 8;
+        default: return false;
+    }
+}
+template <class Desc>
+void note_bad_view(const char* what, const D3D12_RESOURCE_DESC& rd, const Desc& v) {
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 20)
+        lh::log("  %s: view dimension %d does not fit a resource of dimension %d (%llux%ux%u, %u samples) - null view instead",
+                what, (int)v.ViewDimension, (int)rd.Dimension, rd.Width, rd.Height, (unsigned)rd.DepthOrArraySize,
+                rd.SampleDesc.Count);
+}
+// A null descriptor of the view's own kind (PC wants a format for typed nulls).
+void null_srv(ID3D12Device* dev, D3D12_SHADER_RESOURCE_VIEW_DESC v, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    if (v.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE || v.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN)
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    if (v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        v.Buffer = {};
+        v.Format = DXGI_FORMAT_R32_UINT;
+    } else if (v.Format == DXGI_FORMAT_UNKNOWN) {
+        v.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+    if (!v.Shader4ComponentMapping) v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    dev->CreateShaderResourceView(nullptr, &v, h);
+}
+void null_uav(ID3D12Device* dev, D3D12_UNORDERED_ACCESS_VIEW_DESC v, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    if (v.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN) v.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    if (v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+        v.Buffer = {};
+        v.Format = DXGI_FORMAT_R32_UINT;
+    } else if (v.Format == DXGI_FORMAT_UNKNOWN) {
+        v.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+    dev->CreateUnorderedAccessView(nullptr, nullptr, &v, h);
+}
+
 void WINAPI Device_CreateShaderResourceView(void* self, void* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, uint64_t dest) {
     log_view("#18 CreateShaderResourceView", res, desc, desc ? sizeof(*desc) : 0, dest);
     D3D12_CPU_DESCRIPTOR_HANDLE h;
@@ -1302,7 +1355,16 @@ void WINAPI Device_CreateShaderResourceView(void* self, void* res, const D3D12_S
             if (f != (UINT)desc->Format) { pc = *desc; pc.Format = (DXGI_FORMAT)f; use = &pc; }
         }
     }
-    data<DeviceData>(self)->real->CreateShaderResourceView(res_real(res), use, h);
+    ID3D12Resource* rr = res_real(res);
+    if (rr && use && use->ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+        D3D12_RESOURCE_DESC rd = rr->GetDesc();
+        if (!view_dimension_fits(rd, (UINT)use->ViewDimension, false)) {
+            note_bad_view("#18 SRV", rd, *use);
+            null_srv(data<DeviceData>(self)->real, *use, h);
+            return;
+        }
+    }
+    data<DeviceData>(self)->real->CreateShaderResourceView(rr, use, h);
 }
 void WINAPI Device_CreateUnorderedAccessView(void* self, void* res, void* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
                                              uint64_t dest) {
@@ -1316,7 +1378,16 @@ void WINAPI Device_CreateUnorderedAccessView(void* self, void* res, void* counte
         UINT f = host_view_format(res_real(res), (UINT)desc->Format, 'U');
         if (f != (UINT)desc->Format) { pc = *desc; pc.Format = (DXGI_FORMAT)f; use = &pc; }
     }
-    data<DeviceData>(self)->real->CreateUnorderedAccessView(res_real(res), res_real(counter), use, h);
+    ID3D12Resource* rr = res_real(res);
+    if (rr && use) {
+        D3D12_RESOURCE_DESC rd = rr->GetDesc();
+        if (!view_dimension_fits(rd, (UINT)use->ViewDimension, true)) {
+            note_bad_view("#19 UAV", rd, *use);
+            null_uav(data<DeviceData>(self)->real, *use, h);
+            return;
+        }
+    }
+    data<DeviceData>(self)->real->CreateUnorderedAccessView(rr, res_real(counter), use, h);
 }
 void WINAPI Device_CreateRenderTargetView(void* self, void* res, const D3D12_RENDER_TARGET_VIEW_DESC* desc, uint64_t dest) {
     log_view("#20 CreateRenderTargetView", res, desc, desc ? sizeof(*desc) : 0, dest);
@@ -1433,6 +1504,14 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
         v.Buffer.FirstElement += offset / stride;
     }
     v.Format = (DXGI_FORMAT)host_view_format(r, (UINT)v.Format, 'S');  // same PC format rules as #18
+    {
+        D3D12_RESOURCE_DESC have = r->GetDesc();
+        if (!view_dimension_fits(have, (UINT)v.ViewDimension, false)) {
+            note_bad_view("#70 SRV", have, v);
+            null_srv(data<DeviceData>(self)->real, x->view, h);
+            return;
+        }
+    }
     data<DeviceData>(self)->real->CreateShaderResourceView(r, &v, h);
 }
 
@@ -1959,19 +2038,30 @@ HRESULT create_translated_graphics(void* self, const D3D12_PIPELINE_STATE_STREAM
         D3D12_SHADER_BYTECODE bc;
         memcpy(&bc, s.data() + sub.payload, sizeof(bc));
         if (!bc.pShaderBytecode || !bc.BytecodeLength) continue;
-        D3D12_SHADER_VISIBILITY vis = sub.type == 1 ? D3D12_SHADER_VISIBILITY_VERTEX
-                                    : sub.type == 2 ? D3D12_SHADER_VISIBILITY_PIXEL
-                                    : sub.type == 25 ? D3D12_SHADER_VISIBILITY_MESH : D3D12_SHADER_VISIBILITY_ALL;
-        if (vis == D3D12_SHADER_VISIBILITY_ALL) {
-            if (verbose) lh::log("  translated: %s stage is not translated (only VS, PS, MS)", kSubName[sub.type]);
-            return E_NOTIMPL;
-        }
         const lh::vsh::HostShader* t = find_translation(bc.pShaderBytecode, (size_t)bc.BytecodeLength, false);
         if (!t) {
             if (verbose) lh::log("  translated: no translation for the %s", kSubName[sub.type]);
             return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
         }
         if (t->hasRayQueries) return E_NOTIMPL;
+        // For mesh pipelines the stage comes from the translation: the console stream puts its mesh shader in the
+        // subobject PC numbers 24 (amplification), so the driver saw ms_6_6 as an AS ("Cannot
+        // deduce Pipeline State type"). A mesh shader is retagged as PC subobject 25 (MS).
+        // VS and PS keep their subobject's meaning (a console VS may be compiled for another
+        // hardware stage); only the 24/25 pair is decided by the translation.
+        D3D12_SHADER_VISIBILITY vis = sub.type == 1 ? D3D12_SHADER_VISIBILITY_VERTEX
+                                    : sub.type == 2 ? D3D12_SHADER_VISIBILITY_PIXEL
+                                    : (sub.type == 24 || sub.type == 25) && t->stage == lh::vsh::Ms ? D3D12_SHADER_VISIBILITY_MESH
+                                    : D3D12_SHADER_VISIBILITY_ALL;
+        if (vis == D3D12_SHADER_VISIBILITY_ALL) {
+            if (verbose) lh::log("  translated: %s stage (VSH stage %u) is not translated (only VS, PS, MS)", kSubName[sub.type], t->stage);
+            return E_NOTIMPL;
+        }
+        if (vis == D3D12_SHADER_VISIBILITY_MESH && sub.type != 25) {
+            if (sub.type != 24) return E_NOTIMPL;  // same 16-byte payload, 8-aligned: retag in place
+            const uint32_t ms = 25;
+            memcpy(s.data() + sub.payload - kSub[24].align, &ms, 4);
+        }
         stages.push_back({t, vis});
         codeAt.push_back(sub.payload);
     }
