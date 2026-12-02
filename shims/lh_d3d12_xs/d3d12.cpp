@@ -1487,28 +1487,50 @@ void fix_srv_plane(D3D12_SHADER_RESOURCE_VIEW_DESC& v) {
     if (v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) v.Texture2D.PlaneSlice = plane;
     else if (v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) v.Texture2DArray.PlaneSlice = plane;
 }
-// A null descriptor of the view's own kind (PC wants a format for typed nulls).
+// A null descriptor of the view's own kind. Its format must itself be valid for that kind of
+// view, whatever the game asked for: the game's format can be one the PC refuses for the view
+// (seen: a UAV in R32_FLOAT_X8X24_TYPELESS on a depth texture - made null because depth
+// textures have no UAV usage, but the null view kept the format, and THAT removed the device:
+// "The format (R32_FLOAT_X8X24_TYPELESS) cannot be used with a Typed Unordered Access View").
+// Null SRVs use R8G8B8A8_UNORM (buffers R32_UINT), null UAVs R32_UINT: both valid for every
+// view dimension, and a null descriptor reads as zero in any format.
 void null_srv(ID3D12Device* dev, D3D12_SHADER_RESOURCE_VIEW_DESC v, D3D12_CPU_DESCRIPTOR_HANDLE h) {
-    if (v.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE || v.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN)
-        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    if (v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
-        v.Buffer = {};
-        v.Format = DXGI_FORMAT_R32_UINT;
-    } else if (v.Format == DXGI_FORMAT_UNKNOWN) {
-        v.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    D3D12_SHADER_RESOURCE_VIEW_DESC n{};
+    n.ViewDimension = v.ViewDimension;
+    if (n.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE || n.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN)
+        n.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    n.Format = n.ViewDimension == D3D12_SRV_DIMENSION_BUFFER ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R8G8B8A8_UNORM;
+    n.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    // Ranges: whole-resource defaults (a null view has no resource to exceed).
+    switch (n.ViewDimension) {
+        case D3D12_SRV_DIMENSION_TEXTURE1D: n.Texture1D.MipLevels = 1; break;
+        case D3D12_SRV_DIMENSION_TEXTURE1DARRAY: n.Texture1DArray.MipLevels = 1; n.Texture1DArray.ArraySize = 1; break;
+        case D3D12_SRV_DIMENSION_TEXTURE2D: n.Texture2D.MipLevels = 1; break;
+        case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: n.Texture2DArray.MipLevels = 1; n.Texture2DArray.ArraySize = 1; break;
+        case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY: n.Texture2DMSArray.ArraySize = 1; break;
+        case D3D12_SRV_DIMENSION_TEXTURE3D: n.Texture3D.MipLevels = 1; break;
+        case D3D12_SRV_DIMENSION_TEXTURECUBE: n.TextureCube.MipLevels = 1; break;
+        case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: n.TextureCubeArray.MipLevels = 1; n.TextureCubeArray.NumCubes = 1; break;
+        default: break;
     }
-    if (!v.Shader4ComponentMapping) v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    dev->CreateShaderResourceView(nullptr, &v, h);
+    dev->CreateShaderResourceView(nullptr, &n, h);
+    check_removed_after("null SRV", &n, sizeof(n), nullptr);
 }
 void null_uav(ID3D12Device* dev, D3D12_UNORDERED_ACCESS_VIEW_DESC v, D3D12_CPU_DESCRIPTOR_HANDLE h) {
-    if (v.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN) v.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    if (v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
-        v.Buffer = {};
-        v.Format = DXGI_FORMAT_R32_UINT;
-    } else if (v.Format == DXGI_FORMAT_UNKNOWN) {
-        v.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC n{};
+    n.ViewDimension = v.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN ? D3D12_UAV_DIMENSION_TEXTURE2D : v.ViewDimension;
+    // Multisampled UAVs need optional GPU support; a null plain 2D one reads the same (zero).
+    if (n.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DMS) n.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    if (n.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DMSARRAY) n.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+    n.Format = DXGI_FORMAT_R32_UINT;
+    switch (n.ViewDimension) {
+        case D3D12_UAV_DIMENSION_TEXTURE1DARRAY: n.Texture1DArray.ArraySize = 1; break;
+        case D3D12_UAV_DIMENSION_TEXTURE2DARRAY: n.Texture2DArray.ArraySize = 1; break;
+        case D3D12_UAV_DIMENSION_TEXTURE3D: n.Texture3D.WSize = 1; break;
+        default: break;
     }
-    dev->CreateUnorderedAccessView(nullptr, nullptr, &v, h);
+    dev->CreateUnorderedAccessView(nullptr, nullptr, &n, h);
+    check_removed_after("null UAV", &n, sizeof(n), nullptr);
 }
 
 void WINAPI Device_CreateShaderResourceView(void* self, void* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, uint64_t dest) {
